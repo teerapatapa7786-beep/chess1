@@ -30,11 +30,19 @@ struct TrainingSample {
 
 struct Move { int fromR, fromC, toR, toC; };
 
+// สถานะกลางสำหรับซิงค์ทั้ง 6 กระดานให้ตรงกันเสมอ
 mutex championMutex;
 mutex dbMutex;
-atomic<long long> nextGameTicket(0); // บัตรคิวกลาง: กระดาน 1-6 หยิบ 1..6 ใครจบก่อนหยิบเลข 7 ต่อทันที
-atomic<long long> nextMilestone(2);  // เป้าหมายประวัติศาสตร์: 2, 4, 16, 256...
+mutex liveStateMutex;
+
+atomic<long long> nextGameTicket(0);
+atomic<long long> nextMilestone(2);
 atomic<int> globalGeneration(1);
+atomic<bool> isRunning(true);
+
+// เก็บข้อมูลล่าสุดของทั้ง 6 กระดานเพื่อส่งขึ้น Supabase พร้อมกันทีเดียว
+TrainingSample latestArenaFrames[NUM_ARENAS + 1];
+bool arenaFrameReady[NUM_ARENAS + 1] = {false};
 
 size_t WriteCallback(void* contents, size_t size, size_t nmemb, string* userp) {
     userp->append((char*)contents, size * nmemb);
@@ -409,14 +417,45 @@ public:
     }
 };
 
+// เธรดกลางสำหรับรวบรวมภาพทั้ง 6 กระดานส่งขึ้น Supabase พร้อมกันทุก 0.65 วินาที
+void liveBroadcasterWorker() {
+    while (isRunning.load()) {
+        this_thread::sleep_for(chrono::milliseconds(650));
+        vector<TrainingSample> snapshotBatch;
+        {
+            lock_guard<mutex> lock(liveStateMutex);
+            int latestGen = globalGeneration.load();
+            for (int i = 1; i <= NUM_ARENAS; ++i) {
+                if (arenaFrameReady[i]) {
+                    // อัปเดตเลข Gen ให้เป็นค่าล่าสุดตรงกันทุกกระดานก่อนส่ง
+                    string fen = latestArenaFrames[i].fen;
+                    size_t gPos = fen.find("|G:");
+                    size_t mPos = fen.find("|M:");
+                    if (gPos != string::npos && mPos != string::npos) {
+                        fen = fen.substr(0, gPos) + "|G:" + to_string(latestGen) + fen.substr(mPos);
+                    }
+                    snapshotBatch.push_back({i, fen, latestArenaFrames[i].score});
+                }
+            }
+        }
+        if (!snapshotBatch.empty()) {
+            bulkUpsertToSupabase(snapshotBatch);
+        }
+    }
+}
+
+void updateArenaLiveBuffer(int arenaId, const ChessBoard& board, long long matchNum, double evalScore) {
+    lock_guard<mutex> lock(liveStateMutex);
+    int latestGen = globalGeneration.load();
+    latestArenaFrames[arenaId] = {arenaId, board.toFENWithMeta(arenaId, latestGen, matchNum), evalScore};
+    arenaFrameReady[arenaId] = true;
+}
+
 void arenaWorker(int arenaId, ChessAI* sharedChampion) {
-    // หน่วงเริ่มต้นทีละนิดตามเลขสนาม เพื่อให้สนาม 1-6 หยิบเลขเกม 1, 2, 3, 4, 5, 6 เรียงกันเป๊ะตอนเปิดเครื่อง
     this_thread::sleep_for(chrono::milliseconds((arenaId - 1) * 80));
-
     mt19937 gen(random_device{}() + arenaId * 1337);
-    long long localGames = 0;
 
-    while (true) {
+    while (isRunning.load()) {
         ChessAI currentChamp;
         {
             lock_guard<mutex> lock(championMutex);
@@ -426,23 +465,14 @@ void arenaWorker(int arenaId, ChessAI* sharedChampion) {
         ChessAI challenger = currentChamp.createMutatedChild(gen, 0.06, 0.1);
         int challengerPoints = 0;
 
-        // ถ่ายทอดสดรอบแรก (เพื่อให้เห็น 1..6 เริ่มพร้อมกัน) และทุกๆ 12 เกมของสนามนั้น
-        bool streamLive = (localGames % 12 == 0);
-
         for (int side = 0; side < 2; ++side) {
-            // หยิบบัตรคิวกลาง: สนาม 1-6 จะได้ 1, 2, 3, 4, 5, 6 และใครจบเกมก่อนก็จะได้เลข 7 ทันที!
             long long matchNum = ++nextGameTicket;
-            int currentGen = globalGeneration.load();
-
             ChessBoard board;
             int turnCount = 0;
             const int MAX_TURNS = 140;
-            bool isStreamingThisGame = (streamLive && side == 0);
 
-            if (isStreamingThisGame) {
-                bulkUpsertToSupabase({{arenaId, board.toFENWithMeta(arenaId, currentGen, matchNum), 0.0}});
-                this_thread::sleep_for(chrono::milliseconds(400));
-            }
+            updateArenaLiveBuffer(arenaId, board, matchNum, 0.0);
+            this_thread::sleep_for(chrono::milliseconds(400));
 
             int gameResult = 0;
             while (turnCount < MAX_TURNS) {
@@ -470,10 +500,9 @@ void arenaWorker(int arenaId, ChessAI* sharedChampion) {
                 board.makeMove(chosen);
                 turnCount++;
 
-                if (isStreamingThisGame) {
-                    bulkUpsertToSupabase({{arenaId, board.toFENWithMeta(arenaId, currentGen, matchNum), currentChamp.evaluateBoard(board)}});
-                    this_thread::sleep_for(chrono::milliseconds(650));
-                }
+                // อัปเดตสถานะของสนามนี้เข้าบัฟเฟอร์กลางทุกตาเดิน เพื่อให้หน้าเว็บเห็นทุกกระดานสดพร้อมกัน
+                updateArenaLiveBuffer(arenaId, board, matchNum, currentChamp.evaluateBoard(board));
+                this_thread::sleep_for(chrono::milliseconds(650));
             }
 
             if (turnCount >= MAX_TURNS && gameResult == 0) {
@@ -484,20 +513,20 @@ void arenaWorker(int arenaId, ChessAI* sharedChampion) {
             if (side == 0) challengerPoints += gameResult;
             else challengerPoints -= gameResult;
 
-            // เช็กจุดบันทึกประวัติศาสตร์รอบยกกำลังสอง (2, 4, 16, 256...)
+            // บันทึกประวัติศาสตร์กระดานสุดท้ายตอนจบเกม (รอบยกกำลังสอง 2, 4, 16, 256...)
             long long targetMilestone = nextMilestone.load();
             if (matchNum == targetMilestone) {
                 long long nextVal = (targetMilestone <= 3000000000LL) ? (targetMilestone * targetMilestone) : targetMilestone;
                 if (nextMilestone.compare_exchange_strong(targetMilestone, nextVal)) {
                     string resTag = (gameResult == 1) ? "White Win" : (gameResult == -1 ? "Black Win" : "Draw");
-                    bulkUpsertToSupabase({{100 + matchNum, board.toFENWithMeta(arenaId, currentGen, matchNum, resTag), board.getMaterialScore()}});
-                    cout << "[Milestone] Saved Final Board of Game #" << matchNum << " from Arena #" << arenaId << endl;
+                    int latestGen = globalGeneration.load();
+                    bulkUpsertToSupabase({{100 + matchNum, board.toFENWithMeta(arenaId, latestGen, matchNum, resTag), board.getMaterialScore()}});
+                    cout << "[Milestone] Saved Final Board of Game #" << matchNum << " (Gen #" << latestGen << ")" << endl;
                 }
             }
         }
 
-        localGames++;
-
+        // ถ้าผู้ท้าชิงชนะ ให้อัปเกรดแชมป์กลางและเลข Gen ทันที (ทั้ง 6 สนามจะเห็น Gen ใหม่พร้อมกัน)
         if (challengerPoints > 0) {
             lock_guard<mutex> lock(championMutex);
             *sharedChampion = challenger;
@@ -519,7 +548,10 @@ int main() {
         uploadWeightsToSupabase(MODEL_FILE);
     }
 
-    cout << "[System] Launching 6 Parallel Arenas (Shared Queue Counter)..." << endl;
+    cout << "[System] Launching 6 Synchronized Realtime Arenas..." << endl;
+
+    // เปิดตัวส่งข้อมูลกลาง (ซิงค์ทั้ง 6 กระดานพร้อมกันทุก 0.65 วิ)
+    thread broadcaster(liveBroadcasterWorker);
 
     vector<thread> arenas;
     for (int i = 1; i <= NUM_ARENAS; ++i) {
@@ -529,6 +561,8 @@ int main() {
     for (auto& t : arenas) {
         t.join();
     }
+    isRunning = false;
+    broadcaster.join();
 
     curl_global_cleanup();
     return 0;
