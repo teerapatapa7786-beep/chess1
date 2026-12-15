@@ -31,7 +31,10 @@ size_t WriteCallback(void* contents, size_t size, size_t nmemb, string* userp) {
 }
 
 void bulkUpsertToSupabase(const vector<TrainingSample>& batch) {
-    if (batch.empty() || SUPABASE_URL.empty() || SUPABASE_KEY.empty()) return;
+    if (batch.empty() || SUPABASE_URL.empty() || SUPABASE_KEY.empty()) {
+        cout << "[Error] Missing SUPABASE_URL or KEY!" << endl;
+        return;
+    }
     CURL* curl = curl_easy_init();
     if (!curl) return;
 
@@ -47,6 +50,7 @@ void bulkUpsertToSupabase(const vector<TrainingSample>& batch) {
     json << "]";
     string jsonStr = json.str();
 
+    string response;
     struct curl_slist* headers = NULL;
     headers = curl_slist_append(headers, ("apikey: " + SUPABASE_KEY).c_str());
     headers = curl_slist_append(headers, ("Authorization: Bearer " + SUPABASE_KEY).c_str());
@@ -56,7 +60,18 @@ void bulkUpsertToSupabase(const vector<TrainingSample>& batch) {
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonStr.c_str());
-    curl_easy_perform(curl);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+
+    CURLcode res = curl_easy_perform(curl);
+    long httpCode = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+    
+    if (res == CURLE_OK && (httpCode == 200 || httpCode == 201)) {
+        cout << "[DB] Uploaded " << batch.size() << " rows successfully!" << endl;
+    } else {
+        cout << "[DB Error] HTTP: " << httpCode << " | " << curl_easy_strerror(res) << " | " << response << endl;
+    }
 
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -73,6 +88,7 @@ void uploadWeightsToSupabase(const string& localFilePath) {
     if (!curl) return;
 
     string url = SUPABASE_URL + "/storage/v1/object/ai-models/chess_ai_weights.bin";
+    string response;
     struct curl_slist* headers = NULL;
     headers = curl_slist_append(headers, ("apikey: " + SUPABASE_KEY).c_str());
     headers = curl_slist_append(headers, ("Authorization: Bearer " + SUPABASE_KEY).c_str());
@@ -84,12 +100,16 @@ void uploadWeightsToSupabase(const string& localFilePath) {
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "POST");
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, fileContent.c_str());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, fileContent.size());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
 
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     if (res == CURLE_OK && (httpCode == 200 || httpCode == 201)) {
-        cout << "[Storage] Weights synced to Supabase!\n";
+        cout << "[Storage] Weights synced to Supabase!" << endl;
+    } else {
+        cout << "[Storage Error] HTTP: " << httpCode << " | " << response << endl;
     }
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -121,7 +141,7 @@ bool downloadWeightsFromSupabase(const string& localFilePath) {
         ofstream out(localFilePath, ios::binary);
         out.write(responseData.data(), responseData.size());
         out.close();
-        cout << "[Storage] Loaded previous weights!\n";
+        cout << "[Storage] Loaded previous weights!" << endl;
         return true;
     }
     return false;
@@ -142,7 +162,7 @@ public:
         outputBias = 0.0;
 
         if (!downloadWeightsFromSupabase(MODEL_FILE) || !loadModel(MODEL_FILE)) {
-            cout << "[AI] Initializing new random brain...\n";
+            cout << "[AI] Initializing new random brain..." << endl;
             random_device rd;
             mt19937 gen(rd());
             uniform_real_distribution<> dis(-0.1, 0.1);
@@ -265,7 +285,7 @@ int main() {
     vector<TrainingSample> uploadBatch;
 
     long long totalSteps = 0;
-    cout << "[System] Starting 24/7 Cloud Training Loop...\n";
+    cout << "[System] Starting 24/7 Cloud Training Loop..." << endl;
 
     while (true) {
         double evalScore = 0.0;
@@ -277,8 +297,8 @@ int main() {
         uploadBatch.push_back({currentSlot, fen, evalScore});
         currentSlot = (currentSlot % MAX_DB_SLOTS) + 1;
 
-        if (totalSteps % 200 == 0) {
-            cout << "[Progress] Steps: " << totalSteps << " | Last Loss: " << loss << "\n";
+        if (totalSteps % 50 == 0) {
+            cout << "[Progress] Steps: " << totalSteps << " | Last Loss: " << loss << endl;
             bulkUpsertToSupabase(uploadBatch);
             uploadBatch.clear();
 
