@@ -16,7 +16,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libcurl4-openssl-dev
-          g++ -O3 main.cpp -lcurl -o chess_trainer
+          g++ -O3 -pthread main.cpp -lcurl -o chess_trainer
 
       - name: Run Training Session (5.5 Hours)
         env:
