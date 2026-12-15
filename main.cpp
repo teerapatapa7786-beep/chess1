@@ -26,10 +26,10 @@ const string BUFFER_REST_URL = SUPABASE_URL + "/rest/v1/chess_training_buffer";
 const int NUM_ARENAS = 250;
 const int INPUT_SIZE = 768;
 const int HIDDEN_SIZE = 128;
-const int SEARCH_DEPTH = 3; // คิดหลัก 3 ตา + Quiescence Search (ไล่กินจนจบช็อต = เทียบเท่า 5-6 ตา)
+const int SEARCH_DEPTH = 2; // คิดหลัก 2 ตา + Quiescence 2 ชั้น = มองลึก 4 ตาในจังหวะปะทะ (เร็วและไม่ค้าง)
 
 // ==========================================
-// ตารางคะแนนยุทธศาสตร์ตำแหน่ง (Piece-Square Tables - มุมมองหมากขาว)
+// ตารางคะแนนยุทธศาสตร์ตำแหน่ง (Piece-Square Tables)
 // ==========================================
 const int PST_PAWN[64] = {
      0,  0,  0,  0,  0,  0,  0,  0,
@@ -116,8 +116,7 @@ struct Brain {
         if (prob(rng) < 0.15) outputBias += noise(rng);
     }
 
-    // สอนสมองด้วย Backpropagation จากผลลัพธ์การคิดลึก 3-4 ตา (TD-Leaf Learning)
-    void trainFromSearch(const int* feats, int featCount, double targetEval, double lr = 0.0015) {
+    void trainFromSearch(const int* feats, int featCount, double targetEval, double lr = 0.0012) {
         double hiddenAct[HIDDEN_SIZE];
         double pred = outputBias;
 
@@ -181,7 +180,7 @@ struct Brain {
 };
 
 // ==========================================
-// เอนจินหมากรุกความเร็วสูง + Quiescence Search
+// เอนจินหมากรุกความเร็วสูง
 // ==========================================
 struct Move {
     int r1, c1, r2, c2;
@@ -347,7 +346,7 @@ struct Board {
 
     vector<Move> generateLegalMoves(bool capturesOnly = false) const {
         vector<Move> pseudo;
-        pseudo.reserve(40);
+        pseudo.reserve(36);
 
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
@@ -366,7 +365,6 @@ struct Board {
                     }
                     if (capturesOnly && !cap && promo == 0) return;
 
-                    // MVV-LVA: ตัวเล็กกินตัวใหญ่ได้คะแนนเดาสูงสุด (เช่น เบี้ยกินควีน)
                     int guess = (cap ? pieceValue(target) * 12 - pieceValue(p) : 0) + (promo ? 900 : 0);
                     pseudo.push_back({r, c, r2, c2, promo, cap || promo != 0, guess});
                 };
@@ -523,14 +521,13 @@ double evaluatePosition(const Board& b, const Brain& brain) {
         out += fastTanh(sum) * brain.weightsHO[j];
     }
 
-    // ผสาน Neural Network + Material + ตำแหน่งยุทธศาสตร์ (PST)
     return (out * 0.55) + (matAndPos * 0.50);
 }
 
-// Quiescence Search: ไล่คิดตาเดินกินหมากต่อเนื่องจนกระดานนิ่ง (ป้องกันเดินไปโดนกินฟรีตาที่ 4)
+// Quiescence Search 2 ชั้น (เร็วมาก ไม่ค้าง แต่มองเห็นการกินแลกหมากจนจบ)
 double quiescenceSearch(const Board& b, double alpha, double beta, bool maximizingWhite, const Brain& brain, int qDepth = 0) {
     double standPat = evaluatePosition(b, brain);
-    if (qDepth >= 4) return standPat;
+    if (qDepth >= 2) return standPat;
 
     if (maximizingWhite) {
         if (standPat >= beta) return beta;
@@ -599,13 +596,13 @@ double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool 
     }
 }
 
-Move choosePlannedMove(const Board& b, const Brain& brain, mt19937& rng, double& outSearchScore, double epsilon = 0.04) {
+Move choosePlannedMove(const Board& b, const Brain& brain, mt19937& rng, double& outSearchScore, double epsilon = 0.06) {
     vector<Move> moves = b.generateLegalMoves(false);
     if (moves.empty()) return {-1, -1, -1, -1, 0, false, 0};
 
     uniform_real_distribution<double> prob(0.0, 1.0);
     if (prob(rng) < epsilon && moves.size() > 1) {
-        uniform_int_distribution<size_t> pick(0, min<size_t>(moves.size() - 1, 2));
+        uniform_int_distribution<size_t> pick(0, min<size_t>(moves.size() - 1, 3));
         Move chosen = moves[pick(rng)];
         Board next = b;
         next.makeMove(chosen);
@@ -704,8 +701,14 @@ void pushArenaUpdateBatch(const string& jsonPayload) {
 }
 
 // ==========================================
-// Main Loop: 250 กระดานคู่ขนาน (Depth-3 + Quiescence + TD-Leaf + Top-10 Crossover)
+// Main Loop: 250 กระดานคู่ขนาน (ไม่ค้าง + วิ่งพร้อมกันทันที)
 // ==========================================
+struct ArenaInstance {
+    Board board;
+    int ply = 0;
+    bool challengerIsWhite = true;
+};
+
 int main() {
     curl_global_init(CURL_GLOBAL_ALL);
     mt19937 mainRng(random_device{}());
@@ -729,22 +732,32 @@ int main() {
         challengers[i].mutate(tRng, 0.03, 0.025);
     }
 
+    vector<ArenaInstance> arenas(NUM_ARENAS);
     vector<int> arenaScores(NUM_ARENAS, 0);
     vector<string> latestFens(NUM_ARENAS);
     vector<double> latestEvals(NUM_ARENAS, 0.0);
     mutex stateMutex;
     atomic<int64_t> gamesPlayed(championBrain.totalGames);
 
-    auto startTime = chrono::steady_clock::now();
-    const int RUN_SECONDS = 300; // รัน 5 นาทีต่อรอบ
+    // ตั้งค่าเริ่มต้นทั้ง 250 กระดาน
+    for (int i = 0; i < NUM_ARENAS; i++) {
+        arenas[i].board.reset();
+        arenas[i].ply = 0;
+        arenas[i].challengerIsWhite = (i % 2 == 0);
+        latestFens[i] = arenas[i].board.toFEN();
+    }
 
-    cout << "[Swarm] Starting 250 Arenas (Depth-" << SEARCH_DEPTH << " + Quiescence + TD-Leaf)..." << endl;
+    auto startTime = chrono::steady_clock::now();
+    const int RUN_SECONDS = 300;
+
+    // ใช้ Worker Pool พอเหมาะกับ CPU (8 เธรด) วนเดิน 250 กระดานพร้อมกัน (ไม่แย่ง CPU จนค้าง)
+    int numWorkers = max(4, min(16, (int)thread::hardware_concurrency() * 2));
+    cout << "[Swarm] Starting 250 Arenas on " << numWorkers << " fast worker threads..." << endl;
 
     vector<thread> workers;
-    for (int id = 0; id < NUM_ARENAS; id++) {
-        workers.emplace_back([&, id]() {
-            mt19937 rng(random_device{}() + id * 7919);
-            Board board;
+    for (int w = 0; w < numWorkers; w++) {
+        workers.emplace_back([&, w]() {
+            mt19937 rng(random_device{}() + w * 7919);
             int feats[32];
             double dummyMat = 0.0;
 
@@ -752,61 +765,63 @@ int main() {
                 auto now = chrono::steady_clock::now();
                 if (chrono::duration_cast<chrono::seconds>(now - startTime).count() >= RUN_SECONDS) break;
 
-                board.reset();
-                bool challengerIsWhite = (id % 2 == 0);
-                int ply = 0;
+                // วนเดินทีละ 1 ตาให้ทุกกระดานในกลุ่มของเธรดนี้ เพื่อให้ทั้ง 250 กระดานขยับพร้อมกันทันที!
+                for (int id = w; id < NUM_ARENAS; id += numWorkers) {
+                    if (chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - startTime).count() >= RUN_SECONDS) break;
 
-                while (ply < 130 && board.halfMoveClock < 50) {
-                    bool isChallengerTurn = (board.whiteTurn == challengerIsWhite);
+                    ArenaInstance& ar = arenas[id];
+                    bool isChallengerTurn = (ar.board.whiteTurn == ar.challengerIsWhite);
                     Brain& activeBrain = isChallengerTurn ? challengers[id] : championBrain;
 
                     double deepEval = 0.0;
-                    Move m = choosePlannedMove(board, activeBrain, rng, deepEval, 0.04);
-                    if (m.r1 == -1) break;
-                    board.makeMove(m);
-                    ply++;
+                    Move m = choosePlannedMove(ar.board, activeBrain, rng, deepEval, 0.06);
 
-                    // TD-Leaf Learning: ให้ผู้ท้าชิงเรียนรู้ค่าประเมินลึก 3-4 ตาเข้าสู่สมอง Neural Network
-                    if (isChallengerTurn && id > 0 && abs(deepEval) < 50.0) {
-                        int fCnt = extractBoardFeatures(board, feats, dummyMat);
-                        challengers[id].trainFromSearch(feats, fCnt, deepEval, 0.001);
+                    bool gameEnded = false;
+                    int resultPoints = 0;
+
+                    if (m.r1 == -1 || ar.ply >= 120 || ar.board.halfMoveClock >= 50) {
+                        gameEnded = true;
+                        if (m.r1 == -1 && ar.board.isInCheck(ar.board.whiteTurn)) {
+                            bool whiteWon = !ar.board.whiteTurn;
+                            resultPoints = (whiteWon == ar.challengerIsWhite) ? 4 : -3;
+                        } else {
+                            double finalEv = evaluatePosition(ar.board, championBrain);
+                            if (ar.challengerIsWhite && finalEv > 1.2) resultPoints = 1;
+                            else if (!ar.challengerIsWhite && finalEv < -1.2) resultPoints = 1;
+                            else if (ar.challengerIsWhite && finalEv < -1.2) resultPoints = -1;
+                            else if (!ar.challengerIsWhite && finalEv > 1.2) resultPoints = -1;
+                        }
+                    } else {
+                        ar.board.makeMove(m);
+                        ar.ply++;
+
+                        if (isChallengerTurn && id > 0 && abs(deepEval) < 50.0) {
+                            int fCnt = extractBoardFeatures(ar.board, feats, dummyMat);
+                            challengers[id].trainFromSearch(feats, fCnt, deepEval, 0.001);
+                        }
                     }
 
-                    if (ply % 3 == 0) {
+                    {
                         lock_guard<mutex> lock(stateMutex);
-                        latestFens[id] = board.toFEN();
+                        if (gameEnded) {
+                            arenaScores[id] += resultPoints;
+                            gamesPlayed++;
+                            ar.board.reset();
+                            ar.ply = 0;
+                            ar.challengerIsWhite = !ar.challengerIsWhite;
+                        }
+                        latestFens[id] = ar.board.toFEN();
                         latestEvals[id] = deepEval;
                     }
                 }
-
-                vector<Move> rem = board.generateLegalMoves(false);
-                int resultPoints = 0;
-                double finalEv = evaluatePosition(board, championBrain);
-
-                if (rem.empty() && board.isInCheck(board.whiteTurn)) {
-                    bool whiteWon = !board.whiteTurn;
-                    resultPoints = (whiteWon == challengerIsWhite) ? 4 : -3;
-                } else {
-                    if (challengerIsWhite && finalEv > 1.2) resultPoints = 1;
-                    else if (!challengerIsWhite && finalEv < -1.2) resultPoints = 1;
-                    else if (challengerIsWhite && finalEv < -1.2) resultPoints = -1;
-                    else if (!challengerIsWhite && finalEv > 1.2) resultPoints = -1;
-                }
-
-                {
-                    lock_guard<mutex> lock(stateMutex);
-                    arenaScores[id] += resultPoints;
-                    latestFens[id] = board.toFEN();
-                    latestEvals[id] = finalEv;
-                }
-                gamesPlayed++;
             }
         });
     }
 
+    // Thread ส่งภาพขึ้น Supabase ทันทีใน 0.3 วินาทีแรก และอัปเดตทุก 0.9 วินาที
     thread reporter([&]() {
+        this_thread::sleep_for(chrono::milliseconds(300));
         while (true) {
-            this_thread::sleep_for(chrono::milliseconds(1200));
             auto now = chrono::steady_clock::now();
             if (chrono::duration_cast<chrono::seconds>(now - startTime).count() >= RUN_SECONDS) break;
 
@@ -824,15 +839,14 @@ int main() {
             }
             json += "]";
             if (json.size() > 5) pushArenaUpdateBatch(json);
+            this_thread::sleep_for(chrono::milliseconds(900));
         }
     });
 
     for (auto& t : workers) t.join();
     reporter.join();
 
-    // ==========================================
-    // Top-10 Elitism Crossover: คัดหัวกะทิ 10 ตัวเก่งสุดมาผสมพันธุ์
-    // ==========================================
+    // Top-10 Elitism Crossover
     vector<int> ranked(NUM_ARENAS);
     for (int i = 0; i < NUM_ARENAS; i++) ranked[i] = i;
     sort(ranked.begin(), ranked.end(), [&](int a, int b) {
@@ -844,10 +858,9 @@ int main() {
     nextGenBrain.gen = championBrain.gen + 1;
     nextGenBrain.totalGames = gamesPlayed.load();
 
-    // เฉลี่ยน้ำหนักของ Top-10 (โดยให้ตัวที่ 1 มีน้ำหนักมากที่สุด)
     double totalWeight = 0.0;
     for (int k = 0; k < topK; k++) {
-        double w = (topK - k); // 10, 9, 8, ..., 1
+        double w = (topK - k);
         totalWeight += w;
         const Brain& elite = challengers[ranked[k]];
         for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) nextGenBrain.weightsIH[i] += elite.weightsIH[i] * w;
