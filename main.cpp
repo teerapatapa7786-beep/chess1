@@ -20,7 +20,7 @@ const double LEARNING_RATE = 0.005;
 const string MODEL_FILE = "chess_ai_weights.bin";
 
 struct TrainingSample {
-    int slotId;
+    long long slotId;
     string fen;
     double score;
 };
@@ -31,10 +31,7 @@ size_t WriteCallback(void* contents, size_t size, size_t nmemb, string* userp) {
 }
 
 void bulkUpsertToSupabase(const vector<TrainingSample>& batch) {
-    if (batch.empty() || SUPABASE_URL.empty() || SUPABASE_KEY.empty()) {
-        cout << "[Error] Missing SUPABASE_URL or KEY!" << endl;
-        return;
-    }
+    if (batch.empty() || SUPABASE_URL.empty() || SUPABASE_KEY.empty()) return;
     CURL* curl = curl_easy_init();
     if (!curl) return;
 
@@ -68,9 +65,9 @@ void bulkUpsertToSupabase(const vector<TrainingSample>& batch) {
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     
     if (res == CURLE_OK && (httpCode == 200 || httpCode == 201)) {
-        cout << "[DB] Uploaded " << batch.size() << " rows successfully!" << endl;
+        cout << "[DB] Synced " << batch.size() << " record(s) to Supabase!" << endl;
     } else {
-        cout << "[DB Error] HTTP: " << httpCode << " | " << curl_easy_strerror(res) << " | " << response << endl;
+        cout << "[DB Error] HTTP: " << httpCode << " | " << response << endl;
     }
 
     curl_slist_free_all(headers);
@@ -108,8 +105,6 @@ void uploadWeightsToSupabase(const string& localFilePath) {
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     if (res == CURLE_OK && (httpCode == 200 || httpCode == 201)) {
         cout << "[Storage] Weights synced to Supabase!" << endl;
-    } else {
-        cout << "[Storage Error] HTTP: " << httpCode << " | " << response << endl;
     }
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -280,12 +275,12 @@ int main() {
     ChessAI ai;
 
     mt19937 gen(random_device{}());
-    int currentSlot = 1;
-    const int MAX_DB_SLOTS = 10000;
     vector<TrainingSample> uploadBatch;
 
     long long totalSteps = 0;
-    cout << "[System] Starting 24/7 Cloud Training Loop..." << endl;
+    long long nextSaveStep = 2; // เป้าหมายการบันทึก: 2, 4, 16, 256, 65536, ...
+
+    cout << "[System] Starting 24/7 Cloud Training Loop (Quadratic Checkpoints)..." << endl;
 
     while (true) {
         double evalScore = 0.0;
@@ -294,11 +289,23 @@ int main() {
         double loss = ai.trainStep(ai.fenToVector(fen), evalScore);
         totalSteps++;
 
-        uploadBatch.push_back({currentSlot, fen, evalScore});
-        currentSlot = (currentSlot % MAX_DB_SLOTS) + 1;
+        // 1. บันทึกเก็บประวัติถาวรเมื่อถึงรอบที่ยกกำลังสอง (2, 4, 16, 256, 65536...)
+        if (totalSteps == nextSaveStep) {
+            cout << "[Checkpoint] Saving Milestone Step #" << totalSteps << endl;
+            uploadBatch.push_back({totalSteps, fen, evalScore});
+            
+            // คำนวณเป้าหมายถัดไปเป็นกำลังสองของตัวเดิม (ป้องกันเลขล้นเกินขีดจำกัด long long)
+            if (nextSaveStep <= 3000000000LL) {
+                nextSaveStep = nextSaveStep * nextSaveStep;
+            }
+        }
 
+        // 2. ทุกๆ 50 ตาเดิน อัปเดตช่องถ่ายทอดสด (slot_id = 1) และเซฟสมอง AI
         if (totalSteps % 50 == 0) {
-            cout << "[Progress] Steps: " << totalSteps << " | Last Loss: " << loss << endl;
+            // ใส่ slot_id = 1 เพื่อทับข้อมูลเก่าสำหรับหน้าเว็บดูสด (กินพื้นที่แค่ 1 แถวตลอดกาล)
+            uploadBatch.push_back({1, fen, evalScore});
+
+            cout << "[Progress] Steps: " << totalSteps << " | Next Milestone: " << nextSaveStep << " | Loss: " << loss << endl;
             bulkUpsertToSupabase(uploadBatch);
             uploadBatch.clear();
 
