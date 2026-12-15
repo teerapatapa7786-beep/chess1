@@ -4,6 +4,7 @@
 #include <string>
 #include <sstream>
 #include <cmath>
+#include <cstring>
 #include <random>
 #include <chrono>
 #include <thread>
@@ -18,7 +19,7 @@ const string SUPABASE_KEY = getenv("SUPABASE_SERVICE_KEY") ? getenv("SUPABASE_SE
 
 const int INPUT_SIZE = 768;
 const int HIDDEN_SIZE = 128;
-const int NUM_ARENAS = 6; // เทรนพร้อมกัน 6 กระดาน
+const int NUM_ARENAS = 6;
 const string MODEL_FILE = "chess_ai_weights.bin";
 
 struct TrainingSample {
@@ -29,11 +30,10 @@ struct TrainingSample {
 
 struct Move { int fromR, fromC, toR, toC; };
 
-// ตัวแปรกลางสำหรับซิงค์ข้อมูลระหว่าง 6 เธรดอย่างปลอดภัย
 mutex championMutex;
 mutex dbMutex;
-atomic<long long> globalMatches(0);
-atomic<long long> nextMilestone(2);
+atomic<long long> nextGameTicket(0); // บัตรคิวกลาง: กระดาน 1-6 หยิบ 1..6 ใครจบก่อนหยิบเลข 7 ต่อทันที
+atomic<long long> nextMilestone(2);  // เป้าหมายประวัติศาสตร์: 2, 4, 16, 256...
 atomic<int> globalGeneration(1);
 
 size_t WriteCallback(void* contents, size_t size, size_t nmemb, string* userp) {
@@ -204,7 +204,6 @@ public:
         return score;
     }
 
-    // สร้างตาเดินแบบใช้ Fixed Array บน Stack (เร็วกว่า vector หลายเท่า)
     int generateMoves(Move* moves) const {
         int count = 0;
         for (int r = 0; r < 8; ++r) {
@@ -289,7 +288,6 @@ public:
     }
 };
 
-// ฟังก์ชันกระตุ้นสมองความเร็วสูง (Fast Tanh Approximation)
 inline double fastTanh(double x) {
     if (x < -3.0) return -1.0;
     if (x > 3.0) return 1.0;
@@ -359,7 +357,6 @@ public:
         return true;
     }
 
-    // คำนวณคะแนนกระดานแบบ Zero-Allocation (เร็วสูงสุด)
     double evaluateBoard(const ChessBoard& cb) const {
         int activeFeatures[32];
         int featCount = 0;
@@ -412,8 +409,10 @@ public:
     }
 };
 
-// สนามประลองแต่ละเธรด (Arena 1 - 6)
 void arenaWorker(int arenaId, ChessAI* sharedChampion) {
+    // หน่วงเริ่มต้นทีละนิดตามเลขสนาม เพื่อให้สนาม 1-6 หยิบเลขเกม 1, 2, 3, 4, 5, 6 เรียงกันเป๊ะตอนเปิดเครื่อง
+    this_thread::sleep_for(chrono::milliseconds((arenaId - 1) * 80));
+
     mt19937 gen(random_device{}() + arenaId * 1337);
     long long localGames = 0;
 
@@ -424,25 +423,25 @@ void arenaWorker(int arenaId, ChessAI* sharedChampion) {
             currentChamp = *sharedChampion;
         }
 
-        // สร้างผู้ท้าชิงเฉพาะของสนามนี้
         ChessAI challenger = currentChamp.createMutatedChild(gen, 0.06, 0.1);
         int challengerPoints = 0;
 
-        // ถ่ายทอดสด 1 เกม ทุกๆ 15 เกมของแต่ละสนาม (ทำให้เห็น 6 กระดานขยับสดพร้อมกัน!)
-        bool streamLive = (localGames % 15 == 0);
+        // ถ่ายทอดสดรอบแรก (เพื่อให้เห็น 1..6 เริ่มพร้อมกัน) และทุกๆ 12 เกมของสนามนั้น
+        bool streamLive = (localGames % 12 == 0);
 
         for (int side = 0; side < 2; ++side) {
+            // หยิบบัตรคิวกลาง: สนาม 1-6 จะได้ 1, 2, 3, 4, 5, 6 และใครจบเกมก่อนก็จะได้เลข 7 ทันที!
+            long long matchNum = ++nextGameTicket;
+            int currentGen = globalGeneration.load();
+
             ChessBoard board;
             int turnCount = 0;
             const int MAX_TURNS = 140;
-            long long matchNum = ++globalMatches;
-            int currentGen = globalGeneration.load();
-
             bool isStreamingThisGame = (streamLive && side == 0);
 
             if (isStreamingThisGame) {
                 bulkUpsertToSupabase({{arenaId, board.toFENWithMeta(arenaId, currentGen, matchNum), 0.0}});
-                this_thread::sleep_for(chrono::milliseconds(500));
+                this_thread::sleep_for(chrono::milliseconds(400));
             }
 
             int gameResult = 0;
@@ -471,10 +470,9 @@ void arenaWorker(int arenaId, ChessAI* sharedChampion) {
                 board.makeMove(chosen);
                 turnCount++;
 
-                // ส่งภาพทีละ 1 ตาเดินเข้าช่องของสนามตัวเอง (slot_id = 1..6)
                 if (isStreamingThisGame) {
                     bulkUpsertToSupabase({{arenaId, board.toFENWithMeta(arenaId, currentGen, matchNum), currentChamp.evaluateBoard(board)}});
-                    this_thread::sleep_for(chrono::milliseconds(700));
+                    this_thread::sleep_for(chrono::milliseconds(650));
                 }
             }
 
@@ -489,23 +487,22 @@ void arenaWorker(int arenaId, ChessAI* sharedChampion) {
             // เช็กจุดบันทึกประวัติศาสตร์รอบยกกำลังสอง (2, 4, 16, 256...)
             long long targetMilestone = nextMilestone.load();
             if (matchNum == targetMilestone) {
-                if (nextMilestone.compare_exchange_strong(targetMilestone, (targetMilestone <= 3000000000LL) ? targetMilestone * targetMilestone : targetMilestone)) {
+                long long nextVal = (targetMilestone <= 3000000000LL) ? (targetMilestone * targetMilestone) : targetMilestone;
+                if (nextMilestone.compare_exchange_strong(targetMilestone, nextVal)) {
                     string resTag = (gameResult == 1) ? "White Win" : (gameResult == -1 ? "Black Win" : "Draw");
-                    // บันทึกประวัติศาสตร์ที่ slot_id = 100 + matchNum (ไม่ชนกับช่องสด 1-6)
                     bulkUpsertToSupabase({{100 + matchNum, board.toFENWithMeta(arenaId, currentGen, matchNum, resTag), board.getMaterialScore()}});
-                    cout << "[Milestone] Saved Final Board of Match #" << matchNum << " from Arena #" << arenaId << endl;
+                    cout << "[Milestone] Saved Final Board of Game #" << matchNum << " from Arena #" << arenaId << endl;
                 }
             }
         }
 
         localGames++;
 
-        // ถ้าผู้ท้าชิงชนะแชมป์เก่าได้ ให้อัปเกรดแชมป์กลางให้ทั้ง 6 สนามใช้ต่อทันที!
         if (challengerPoints > 0) {
             lock_guard<mutex> lock(championMutex);
             *sharedChampion = challenger;
             int newGen = ++globalGeneration;
-            cout << "[VICTORY - Arena #" << arenaId << "] Promoted to Gen #" << newGen << " (Total Matches: " << globalMatches.load() << ")" << endl;
+            cout << "[VICTORY - Arena #" << arenaId << "] Promoted to Gen #" << newGen << " (Total Games: " << nextGameTicket.load() << ")" << endl;
             sharedChampion->saveModel(MODEL_FILE);
             uploadWeightsToSupabase(MODEL_FILE);
         }
@@ -522,9 +519,8 @@ int main() {
         uploadWeightsToSupabase(MODEL_FILE);
     }
 
-    cout << "[System] Launching 6 Parallel Training Arenas..." << endl;
+    cout << "[System] Launching 6 Parallel Arenas (Shared Queue Counter)..." << endl;
 
-    // ปล่อย 6 เธรดซ้อมพร้อมกัน
     vector<thread> arenas;
     for (int i = 1; i <= NUM_ARENAS; ++i) {
         arenas.emplace_back(arenaWorker, i, &champion);
