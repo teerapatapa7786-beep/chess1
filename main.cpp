@@ -21,7 +21,7 @@ const string SUPABASE_URL = "https://gpitzmqazekwouyoaldf.supabase.co";
 const string SUPABASE_KEY = "sb_publishable_l079aqke2WAMAPQHbp7Oxw_dApVVFGe";
 const string BIN_DOWNLOAD_URL = SUPABASE_URL + "/storage/v1/object/public/ai-models/chess_ai_weights.bin";
 const string BIN_UPLOAD_URL = SUPABASE_URL + "/storage/v1/object/ai-models/chess_ai_weights.bin";
-const string BUFFER_REST_URL = SUPABASE_URL + "/rest/v1/chess_training_buffer";
+const string BUFFER_REST_URL = SUPABASE_URL + "/rest/v1/chess_training_buffer?on_conflict=slot_id";
 
 const int NUM_ARENAS = 250;
 const int INPUT_SIZE = 768;
@@ -690,12 +690,17 @@ void pushArenaUpdateBatch(const string& jsonPayload) {
     headers = curl_slist_append(headers, ("apikey: " + SUPABASE_KEY).c_str());
     headers = curl_slist_append(headers, ("Authorization: Bearer " + SUPABASE_KEY).c_str());
     headers = curl_slist_append(headers, "Content-Type: application/json");
-    headers = curl_slist_append(headers, "Prefer: resolution=merge-duplicates");
+    headers = curl_slist_append(headers, "Prefer: resolution=merge-duplicates,return=minimal");
 
     curl_easy_setopt(curl, CURLOPT_URL, BUFFER_REST_URL.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonPayload.c_str());
-    curl_easy_perform(curl);
+    CURLcode res = curl_easy_perform(curl);
+    long httpCode = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+    if (res != CURLE_OK || (httpCode != 200 && httpCode != 201 && httpCode != 204)) {
+        cerr << "[Supabase Error] HTTP " << httpCode << endl;
+    }
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
 }
@@ -739,7 +744,6 @@ int main() {
     mutex stateMutex;
     atomic<int64_t> gamesPlayed(championBrain.totalGames);
 
-    // ตั้งค่าเริ่มต้นทั้ง 250 กระดาน
     for (int i = 0; i < NUM_ARENAS; i++) {
         arenas[i].board.reset();
         arenas[i].ply = 0;
@@ -750,7 +754,6 @@ int main() {
     auto startTime = chrono::steady_clock::now();
     const int RUN_SECONDS = 300;
 
-    // ใช้ Worker Pool พอเหมาะกับ CPU (8 เธรด) วนเดิน 250 กระดานพร้อมกัน (ไม่แย่ง CPU จนค้าง)
     int numWorkers = max(4, min(16, (int)thread::hardware_concurrency() * 2));
     cout << "[Swarm] Starting 250 Arenas on " << numWorkers << " fast worker threads..." << endl;
 
@@ -765,7 +768,6 @@ int main() {
                 auto now = chrono::steady_clock::now();
                 if (chrono::duration_cast<chrono::seconds>(now - startTime).count() >= RUN_SECONDS) break;
 
-                // วนเดินทีละ 1 ตาให้ทุกกระดานในกลุ่มของเธรดนี้ เพื่อให้ทั้ง 250 กระดานขยับพร้อมกันทันที!
                 for (int id = w; id < NUM_ARENAS; id += numWorkers) {
                     if (chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - startTime).count() >= RUN_SECONDS) break;
 
@@ -818,7 +820,6 @@ int main() {
         });
     }
 
-    // Thread ส่งภาพขึ้น Supabase ทันทีใน 0.3 วินาทีแรก และอัปเดตทุก 0.9 วินาที
     thread reporter([&]() {
         this_thread::sleep_for(chrono::milliseconds(300));
         while (true) {
