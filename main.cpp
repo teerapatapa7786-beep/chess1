@@ -35,10 +35,10 @@ const int GENS_PER_JOB = 12;         // เทรนต่อเนื่อง 
 // ==========================================
 const int PST_PAWN[64] = {
      0,  0,  0,  0,  0,  0,  0,  0,
-    50, 50, 50, 50, 50, 50, 50, 50,
-    10, 10, 20, 30, 30, 20, 10, 10,
+    60, 60, 60, 65, 65, 60, 60, 60,
+    15, 15, 25, 35, 35, 25, 15, 15,
      5,  5, 10, 25, 25, 10,  5,  5,
-     0,  0,  0, 20, 20,  0,  0,  0,
+     0,  0,  0, 22, 22,  0,  0,  0,
      5, -5,-10,  0,  0,-10, -5,  5,
      5, 10, 10,-20,-20, 10, 10,  5,
      0,  0,  0,  0,  0,  0,  0,  0
@@ -47,10 +47,10 @@ const int PST_PAWN[64] = {
 const int PST_KNIGHT[64] = {
    -50,-40,-30,-30,-30,-30,-40,-50,
    -40,-20,  0,  0,  0,  0,-20,-40,
-   -30,  0, 10, 15, 15, 10,  0,-30,
-   -30,  5, 15, 20, 20, 15,  5,-30,
-   -30,  0, 15, 20, 20, 15,  0,-30,
-   -30,  5, 10, 15, 15, 10,  5,-30,
+   -30,  0, 10, 12, 12, 10,  0,-30,
+   -30,  5, 12, 18, 18, 12,  5,-30,
+   -30,  0, 15, 18, 18, 15,  0,-30,
+   -30,  5, 12, 15, 15, 12,  5,-30,
    -40,-20,  0,  5,  5,  0,-20,-40,
    -50,-40,-30,-30,-30,-30,-40,-50
 };
@@ -58,12 +58,23 @@ const int PST_KNIGHT[64] = {
 const int PST_BISHOP[64] = {
    -20,-10,-10,-10,-10,-10,-10,-20,
    -10,  0,  0,  0,  0,  0,  0,-10,
-   -10,  0,  5, 10, 10,  5,  0,-10,
-   -10,  5,  5, 10, 10,  5,  5,-10,
-   -10,  0, 10, 10, 10, 10,  0,-10,
-   -10, 10, 10, 10, 10, 10, 10,-10,
-   -10,  5,  0,  0,  0,  0,  5,-10,
+   -10,  0,  5,  8,  8,  5,  0,-10,
+   -10,  2,  8, 10, 10,  8,  2,-10,
+   -10,  5, 10, 10, 10, 10,  5,-10,
+   -10, 10, 12, 10, 10, 12, 10,-10,
+   -10,  8,  0,  0,  0,  0,  8,-10,
    -20,-10,-10,-10,-10,-10,-10,-20
+};
+
+const int PST_QUEEN[64] = {
+   -20,-10,-10, -5, -5,-10,-10,-20,
+   -10,  0,  0,  0,  0,  0,  0,-10,
+   -10,  0,  2,  2,  2,  2,  0,-10,
+    -5,  0,  2,  4,  4,  2,  0, -5,
+     0,  0,  2,  4,  4,  2,  0, -5,
+   -10,  2,  2,  2,  2,  2,  0,-10,
+   -10,  0,  5,  0,  0,  0,  0,-10,
+   -20,-10,-10,  5,  5,-10,-10,-20
 };
 
 const int PST_KING[64] = {
@@ -74,7 +85,7 @@ const int PST_KING[64] = {
    -20,-30,-30,-40,-40,-30,-30,-20,
    -10,-20,-20,-20,-20,-20,-20,-10,
     20, 20,  0,  0,  0,  0, 20, 20,
-    20, 30, 10,  0,  0, 10, 30, 20
+    20, 35, 10,  0,  0, 10, 35, 20
 };
 
 // ==========================================
@@ -86,10 +97,10 @@ struct Brain {
     double hiddenBias[HIDDEN_SIZE];
     double outputBias;
     int32_t gen;
-    int32_t pad;
+    int32_t magic;
     int64_t totalGames;
 
-    Brain() : outputBias(0.0), gen(1), pad(0), totalGames(0) {
+    Brain() : outputBias(0.0), gen(1), magic(20261216), totalGames(0) {
         memset(weightsIH, 0, sizeof(weightsIH));
         memset(weightsHO, 0, sizeof(weightsHO));
         memset(hiddenBias, 0, sizeof(hiddenBias));
@@ -103,6 +114,9 @@ struct Brain {
             hiddenBias[j] = 0.0;
         }
         outputBias = 0.0;
+        gen = 1;
+        magic = 20261216;
+        totalGames = 0;
     }
 
     void mutate(mt19937& rng, double rate = 0.03, double strength = 0.025) {
@@ -145,15 +159,18 @@ struct Brain {
     }
 
     bool saveToFile(const string& filename) const {
-        ofstream out(filename, ios::binary);
+        ofstream out(filename, ios::binary | ios::trunc);
         if (!out) return false;
+        int32_t saveGen = max(1, gen);
+        int32_t saveMagic = 20261216;
         out.write(reinterpret_cast<const char*>(weightsIH), sizeof(weightsIH));
         out.write(reinterpret_cast<const char*>(weightsHO), sizeof(weightsHO));
         out.write(reinterpret_cast<const char*>(hiddenBias), sizeof(hiddenBias));
         out.write(reinterpret_cast<const char*>(&outputBias), sizeof(outputBias));
-        out.write(reinterpret_cast<const char*>(&gen), sizeof(gen));
-        out.write(reinterpret_cast<const char*>(&pad), sizeof(pad));
+        out.write(reinterpret_cast<const char*>(&saveGen), sizeof(saveGen));
+        out.write(reinterpret_cast<const char*>(&saveMagic), sizeof(saveMagic));
         out.write(reinterpret_cast<const char*>(&totalGames), sizeof(totalGames));
+        out.flush();
         return out.good();
     }
 
@@ -165,7 +182,10 @@ struct Brain {
         in.seekg(0, ios::beg);
 
         size_t weightsSize = sizeof(weightsIH) + sizeof(weightsHO) + sizeof(hiddenBias) + sizeof(outputBias);
-        if (fileSize < weightsSize) return false;
+        if (fileSize < weightsSize) {
+            cerr << "[Load Error] File too small: " << fileSize << " bytes" << endl;
+            return false;
+        }
 
         in.read(reinterpret_cast<char*>(weightsIH), sizeof(weightsIH));
         in.read(reinterpret_cast<char*>(weightsHO), sizeof(weightsHO));
@@ -173,9 +193,19 @@ struct Brain {
         in.read(reinterpret_cast<char*>(&outputBias), sizeof(outputBias));
 
         if (fileSize >= weightsSize + 16) {
-            in.read(reinterpret_cast<char*>(&gen), sizeof(gen));
-            in.read(reinterpret_cast<char*>(&pad), sizeof(pad));
-            in.read(reinterpret_cast<char*>(&totalGames), sizeof(totalGames));
+            int32_t loadedGen = 1;
+            int32_t loadedMagic = 0;
+            int64_t loadedGames = 0;
+            in.read(reinterpret_cast<char*>(&loadedGen), sizeof(loadedGen));
+            in.read(reinterpret_cast<char*>(&loadedMagic), sizeof(loadedMagic));
+            in.read(reinterpret_cast<char*>(&loadedGames), sizeof(loadedGames));
+
+            gen = (loadedGen >= 1 && loadedGen < 1000000) ? loadedGen : 1;
+            magic = 20261216;
+            totalGames = (loadedGames >= 0) ? loadedGames : 0;
+        } else {
+            gen = 1;
+            totalGames = 0;
         }
         return true;
     }
@@ -457,7 +487,7 @@ struct Board {
 };
 
 // ==========================================
-// ฟังก์ชันประเมินกระดาน + Quiescence + Minimax
+// ฟังก์ชันประเมินกระดาน: วินัยต้นเกม + สัญชาตญาณปิดเกม (Mop-up)
 // ==========================================
 inline double fastTanh(double x) {
     if (x < -3.0) return -1.0;
@@ -476,10 +506,14 @@ int pieceToPlane(char p) {
     }
 }
 
-int extractBoardFeatures(const Board& b, int* feats, double& matAndPosOut) {
+int extractBoardFeatures(const Board& b, int* feats, double& strategicScoreOut) {
     int featCount = 0;
-    double mat = 0.0;
+    double wMat = 0.0, bMat = 0.0;
     double pos = 0.0;
+
+    int wKr = 7, wKc = 4, bKr = 0, bKc = 4;
+    int wUndevelopedMinors = 0, bUndevelopedMinors = 0;
+    bool wQueenOut = false, bQueenOut = false;
 
     for (int r = 0; r < 8; r++) {
         for (int c = 0; c < 8; c++) {
@@ -493,26 +527,62 @@ int extractBoardFeatures(const Board& b, int* feats, double& matAndPosOut) {
             int pstIdx = isW ? sq : ((7 - r) * 8 + c);
             char up = toupper(p);
 
-            if (up != 'K') {
+            if (up == 'K') {
+                if (isW) { wKr = r; wKc = c; }
+                else { bKr = r; bKc = c; }
+            } else {
                 double val = Board::pieceValue(p) / 100.0;
-                mat += isW ? val : -val;
+                if (isW) wMat += val;
+                else bMat += val;
             }
+
+            if (isW) {
+                if (r == 7 && (p == 'N' || p == 'B')) wUndevelopedMinors++;
+                if (p == 'Q' && r < 6) wQueenOut = true;
+            } else {
+                if (r == 0 && (p == 'n' || p == 'b')) bUndevelopedMinors++;
+                if (p == 'q' && r > 1) bQueenOut = true;
+            }
+
             int pBonus = 0;
             if (up == 'P') pBonus = PST_PAWN[pstIdx];
             else if (up == 'N') pBonus = PST_KNIGHT[pstIdx];
             else if (up == 'B') pBonus = PST_BISHOP[pstIdx];
-            else if (up == 'K') pBonus = PST_KING[pstIdx];
+            else if (up == 'Q') pBonus = PST_QUEEN[pstIdx];
+            else if (up == 'K') {
+                bool isEndgame = (wMat + bMat) <= 18.0;
+                pBonus = isEndgame ? 0 : PST_KING[pstIdx];
+            }
             pos += isW ? (pBonus / 100.0) : -(pBonus / 100.0);
         }
     }
-    matAndPosOut = mat + (pos * 0.35);
+
+    if (wQueenOut && wUndevelopedMinors >= 2) pos -= 0.45 * wUndevelopedMinors;
+    if (bQueenOut && bUndevelopedMinors >= 2) pos += 0.45 * bUndevelopedMinors;
+
+    double matDiff = wMat - bMat;
+    double mopUpBonus = 0.0;
+
+    if (matDiff >= 3.0 && bMat <= 4.0) {
+        double bCenterDist = abs(bKr - 3.5) + abs(bKc - 3.5);
+        double kingDist = abs(wKr - bKr) + abs(wKc - bKc);
+        mopUpBonus += (bCenterDist * 0.45) + ((14.0 - kingDist) * 0.25);
+        if (b.isInCheck(false)) mopUpBonus += 0.60;
+    } else if (matDiff <= -3.0 && wMat <= 4.0) {
+        double wCenterDist = abs(wKr - 3.5) + abs(wKc - 3.5);
+        double kingDist = abs(wKr - bKr) + abs(wKc - bKc);
+        mopUpBonus -= (wCenterDist * 0.45) + ((14.0 - kingDist) * 0.25);
+        if (b.isInCheck(true)) mopUpBonus -= 0.60;
+    }
+
+    strategicScoreOut = matDiff + (pos * 0.35) + mopUpBonus;
     return featCount;
 }
 
 double evaluatePosition(const Board& b, const Brain& brain) {
     int feats[32];
-    double matAndPos = 0.0;
-    int featCount = extractBoardFeatures(b, feats, matAndPos);
+    double strategicScore = 0.0;
+    int featCount = extractBoardFeatures(b, feats, strategicScore);
 
     double out = brain.outputBias;
     for (int j = 0; j < HIDDEN_SIZE; j++) {
@@ -523,7 +593,7 @@ double evaluatePosition(const Board& b, const Brain& brain) {
         out += fastTanh(sum) * brain.weightsHO[j];
     }
 
-    return (out * 0.55) + (matAndPos * 0.50);
+    return (out * 0.45) + (strategicScore * 0.60);
 }
 
 double quiescenceSearch(const Board& b, double alpha, double beta, bool maximizingWhite, const Brain& brain, int qDepth = 0) {
@@ -597,7 +667,7 @@ double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool 
     }
 }
 
-Move choosePlannedMove(const Board& b, const Brain& brain, mt19937& rng, double& outSearchScore, double epsilon = 0.06) {
+Move choosePlannedMove(const Board& b, const Brain& brain, mt19937& rng, double& outSearchScore, double epsilon = 0.05) {
     vector<Move> moves = b.generateLegalMoves(false);
     if (moves.empty()) return {-1, -1, -1, -1, 0, false, 0};
 
@@ -633,10 +703,15 @@ Move choosePlannedMove(const Board& b, const Brain& brain, mt19937& rng, double&
 }
 
 // ==========================================
-// ระบบเชื่อมต่อ Supabase (CURL)
+// ระบบเชื่อมต่อ Supabase (CURL - ดาวน์โหลด & อัปโหลด .bin)
 // ==========================================
 size_t writeFileCallback(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     return fwrite(ptr, size, nmemb, stream);
+}
+
+size_t discardResponseCallback(void* ptr, size_t size, size_t nmemb, string* data) {
+    data->append((char*)ptr, size * nmemb);
+    return size * nmemb;
 }
 
 bool downloadWeightsFromSupabase(const string& localPath) {
@@ -655,7 +730,12 @@ bool downloadWeightsFromSupabase(const string& localPath) {
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     fclose(fp);
     curl_easy_cleanup(curl);
-    return (res == CURLE_OK && httpCode == 200);
+
+    if (res != CURLE_OK || httpCode != 200) {
+        cout << "[Cloud Download] No existing .bin found (HTTP " << httpCode << ")" << endl;
+        return false;
+    }
+    return true;
 }
 
 bool uploadWeightsToSupabase(const string& localPath) {
@@ -666,20 +746,25 @@ bool uploadWeightsToSupabase(const string& localPath) {
     CURL* curl = curl_easy_init();
     if (!curl) return false;
 
+    string respBody;
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, ("apikey: " + SUPABASE_KEY).c_str());
     headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
     headers = curl_slist_append(headers, "x-upsert: true");
+    headers = curl_slist_append(headers, "Cache-Control: max-age=0");
 
     curl_easy_setopt(curl, CURLOPT_URL, BIN_UPLOAD_URL.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_POSTFIELDS, buf.data());
     curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, buf.size());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardResponseCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &respBody);
+
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
     if (res != CURLE_OK || (httpCode != 200 && httpCode != 201)) {
-        cerr << "[Upload .bin Error] HTTP " << httpCode << endl;
+        cerr << "[Upload .bin Error] HTTP " << httpCode << " | Resp: " << respBody << endl;
     }
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
@@ -708,7 +793,7 @@ void pushArenaUpdateBatch(const string& jsonPayload) {
 }
 
 // ==========================================
-// Main Loop: เทรนต่อเนื่องหลาย Gen ไม่หยุดกลางคัน
+// Main Loop: เทรนต่อเนื่องหลาย Gen + บันทึกข้ามรอบชัวร์ 100%
 // ==========================================
 struct ArenaInstance {
     Board board;
@@ -730,13 +815,14 @@ int main() {
         cout << "[Local] Loaded Gen #" << championBrain.gen << endl;
     } else {
         championBrain.randomize(mainRng);
-        cout << "[Init] Created new Gen #1 Brain" << endl;
+        championBrain.saveToFile(localBin);
+        cout << "[Init] Created new Gen #1 Brain -> Uploading initial .bin..." << endl;
+        uploadWeightsToSupabase(localBin);
     }
 
     atomic<int64_t> gamesPlayed(championBrain.totalGames);
     int numWorkers = max(4, min(16, (int)thread::hardware_concurrency() * 2));
 
-    // วนลูปวิวัฒนาการต่อเนื่อง GENS_PER_JOB รอบ (12 Gen รวดไม่หยุด)
     for (int cycle = 0; cycle < GENS_PER_JOB; cycle++) {
         vector<Brain> challengers(NUM_ARENAS, championBrain);
         for (int i = 1; i < NUM_ARENAS; i++) {
@@ -779,7 +865,7 @@ int main() {
                         Brain& activeBrain = isChallengerTurn ? challengers[id] : championBrain;
 
                         double deepEval = 0.0;
-                        Move m = choosePlannedMove(ar.board, activeBrain, rng, deepEval, 0.06);
+                        Move m = choosePlannedMove(ar.board, activeBrain, rng, deepEval, 0.05);
 
                         bool gameEnded = false;
                         int resultPoints = 0;
@@ -788,13 +874,13 @@ int main() {
                             gameEnded = true;
                             if (m.r1 == -1 && ar.board.isInCheck(ar.board.whiteTurn)) {
                                 bool whiteWon = !ar.board.whiteTurn;
-                                resultPoints = (whiteWon == ar.challengerIsWhite) ? 4 : -3;
+                                resultPoints = (whiteWon == ar.challengerIsWhite) ? 6 : -4;
                             } else {
                                 double finalEv = evaluatePosition(ar.board, championBrain);
-                                if (ar.challengerIsWhite && finalEv > 1.2) resultPoints = 1;
+                                if (ar.challengerIsWhite && finalEv > 4.0) resultPoints = -1;
+                                else if (!ar.challengerIsWhite && finalEv < -4.0) resultPoints = -1;
+                                else if (ar.challengerIsWhite && finalEv > 1.2) resultPoints = 1;
                                 else if (!ar.challengerIsWhite && finalEv < -1.2) resultPoints = 1;
-                                else if (ar.challengerIsWhite && finalEv < -1.2) resultPoints = -1;
-                                else if (!ar.challengerIsWhite && finalEv > 1.2) resultPoints = -1;
                             }
                         } else {
                             ar.board.makeMove(m);
@@ -860,6 +946,7 @@ int main() {
         int topK = 10;
         Brain nextGenBrain;
         nextGenBrain.gen = championBrain.gen + 1;
+        nextGenBrain.magic = 20261216;
         nextGenBrain.totalGames = gamesPlayed.load();
 
         double totalWeight = 0.0;
