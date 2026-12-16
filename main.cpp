@@ -632,7 +632,7 @@ Move choosePlannedMove(const Board& b, const Brain& brain, mt19937& rng, double&
 }
 
 // ==========================================
-// ระบบเชื่อมต่อ Supabase (CURL)
+// ระบบเชื่อมต่อ Supabase (CURL - แก้ 401 ใช้เฉพาะ apikey)
 // ==========================================
 size_t writeFileCallback(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     return fwrite(ptr, size, nmemb, stream);
@@ -667,7 +667,6 @@ bool uploadWeightsToSupabase(const string& localPath) {
 
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, ("apikey: " + SUPABASE_KEY).c_str());
-    headers = curl_slist_append(headers, ("Authorization: Bearer " + SUPABASE_KEY).c_str());
     headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
     headers = curl_slist_append(headers, "x-upsert: true");
 
@@ -678,6 +677,9 @@ bool uploadWeightsToSupabase(const string& localPath) {
     CURLcode res = curl_easy_perform(curl);
     long httpCode = 0;
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+    if (res != CURLE_OK || (httpCode != 200 && httpCode != 201)) {
+        cerr << "[Upload .bin Error] HTTP " << httpCode << endl;
+    }
     curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
     return (res == CURLE_OK && (httpCode == 200 || httpCode == 201));
@@ -688,7 +690,6 @@ void pushArenaUpdateBatch(const string& jsonPayload) {
     if (!curl) return;
     struct curl_slist* headers = nullptr;
     headers = curl_slist_append(headers, ("apikey: " + SUPABASE_KEY).c_str());
-    headers = curl_slist_append(headers, ("Authorization: Bearer " + SUPABASE_KEY).c_str());
     headers = curl_slist_append(headers, "Content-Type: application/json");
     headers = curl_slist_append(headers, "Prefer: resolution=merge-duplicates,return=minimal");
 
