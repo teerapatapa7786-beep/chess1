@@ -1,12 +1,15 @@
 #include <iostream>
 #include <vector>
 #include <string>
-#include <sstream>
 #include <cmath>
+#include <random>
 #include <fstream>
+#include <thread>
+#include <mutex>
+#include <atomic>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
-#include <ctime>
 #include <curl/curl.h>
 
 using namespace std;
@@ -15,10 +18,14 @@ const string SUPABASE_URL = "https://gpitzmqazekwouyoaldf.supabase.co";
 const string SUPABASE_KEY = "sb_publishable_l079aqke2WAMAPQHbp7Oxw_dApVVFGe";
 const string BIN_DOWNLOAD_URL = SUPABASE_URL + "/storage/v1/object/public/ai-models/chess_ai_weights.bin";
 const string BIN_UPLOAD_URL = SUPABASE_URL + "/storage/v1/object/public/ai-models/chess_ai_weights.bin";
+const string BUFFER_REST_URL = SUPABASE_URL + "/rest/v1/chess_training_buffer?on_conflict=slot_id";
 
+const int NUM_ARENAS = 250;
 const int INPUT_SIZE = 768;
 const int HIDDEN_SIZE = 128;
-const int SEARCH_DEPTH = 3;
+const int SEARCH_DEPTH = 2;
+const int SECONDS_PER_GEN = 120;
+const int GENS_PER_JOB = 12;
 
 const int PST_PAWN[64] = {
      0,  0,  0,  0,  0,  0,  0,  0,
@@ -51,6 +58,17 @@ const int PST_BISHOP[64] = {
    -10, 10, 12, 10, 10, 12, 10,-10,
    -10,  8,  0,  0,  0,  0,  8,-10,
    -20,-10,-10,-10,-10,-10,-10,-20
+};
+
+const int PST_ROOK[64] = {
+    10, 15, 15, 15, 15, 15, 15, 10,
+    25, 30, 30, 30, 30, 30, 30, 25,
+     0,  5,  5,  5,  5,  5,  5,  0,
+     0,  5,  5,  5,  5,  5,  5,  0,
+     0,  5,  5,  5,  5,  5,  5,  0,
+     0,  5,  5,  5,  5,  5,  5,  0,
+     0,  5,  5,  5,  5,  5,  5,  0,
+   -10,  0,  5, 10, 10,  5,  0,-10
 };
 
 const int PST_QUEEN[64] = {
@@ -90,7 +108,33 @@ struct Brain {
         memset(hiddenBias, 0, sizeof(hiddenBias));
     }
 
-    void trainFromSearch(const int* feats, int featCount, double targetEval, double lr = 0.0015) {
+    void randomize(mt19937& rng) {
+        uniform_real_distribution<double> dist(-0.15, 0.15);
+        for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) weightsIH[i] = dist(rng);
+        for (int j = 0; j < HIDDEN_SIZE; j++) {
+            weightsHO[j] = dist(rng);
+            hiddenBias[j] = 0.0;
+        }
+        outputBias = 0.0;
+        gen = 1;
+        magic = 20261216;
+        totalGames = 0;
+    }
+
+    void mutate(mt19937& rng, double rate = 0.03, double strength = 0.025) {
+        uniform_real_distribution<double> prob(0.0, 1.0);
+        normal_distribution<double> noise(0.0, strength);
+        for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) {
+            if (prob(rng) < rate) weightsIH[i] += noise(rng);
+        }
+        for (int j = 0; j < HIDDEN_SIZE; j++) {
+            if (prob(rng) < rate * 2.0) weightsHO[j] += noise(rng);
+            if (prob(rng) < rate * 2.0) hiddenBias[j] += noise(rng);
+        }
+        if (prob(rng) < 0.15) outputBias += noise(rng);
+    }
+
+    void trainFromSearch(const int* feats, int featCount, double targetEval, double lr = 0.0012) {
         double hiddenAct[HIDDEN_SIZE];
         double pred = outputBias;
 
@@ -138,6 +182,7 @@ struct Brain {
         in.seekg(0, ios::end);
         size_t fileSize = in.tellg();
         in.seekg(0, ios::beg);
+
         size_t weightsSize = sizeof(weightsIH) + sizeof(weightsHO) + sizeof(hiddenBias) + sizeof(outputBias);
         if (fileSize < weightsSize) return false;
 
@@ -145,6 +190,7 @@ struct Brain {
         in.read(reinterpret_cast<char*>(weightsHO), sizeof(weightsHO));
         in.read(reinterpret_cast<char*>(hiddenBias), sizeof(hiddenBias));
         in.read(reinterpret_cast<char*>(&outputBias), sizeof(outputBias));
+
         if (fileSize >= weightsSize + 16) {
             int32_t loadedGen = 1;
             int32_t loadedMagic = 0;
@@ -152,11 +198,13 @@ struct Brain {
             in.read(reinterpret_cast<char*>(&loadedGen), sizeof(loadedGen));
             in.read(reinterpret_cast<char*>(&loadedMagic), sizeof(loadedMagic));
             in.read(reinterpret_cast<char*>(&loadedGames), sizeof(loadedGames));
-            if (loadedGen >= gen) {
-                gen = loadedGen;
-                totalGames = max(totalGames, loadedGames);
-            }
+
+            gen = (loadedGen >= 1 && loadedGen < 1000000) ? loadedGen : 1;
             magic = 20261216;
+            totalGames = (loadedGames >= 0) ? loadedGames : 0;
+        } else {
+            gen = 1;
+            totalGames = 0;
         }
         return true;
     }
@@ -167,23 +215,13 @@ struct Move {
     char promo;
     bool isCapture;
     int scoreGuess;
-
-    string toUCI() const {
-        if (r1 < 0) return "0000";
-        string s;
-        s += char('a' + c1);
-        s += char('0' + (8 - r1));
-        s += char('a' + c2);
-        s += char('0' + (8 - r2));
-        if (promo != 0) s += char(tolower(promo));
-        return s;
-    }
 };
 
 struct Board {
     char grid[8][8];
     bool whiteTurn;
     bool wCastleK, wCastleQ, bCastleK, bCastleQ;
+    int halfMoveClock;
 
     void reset() {
         const char* init[8] = {
@@ -195,29 +233,31 @@ struct Board {
                 grid[r][c] = init[r][c];
         whiteTurn = true;
         wCastleK = wCastleQ = bCastleK = bCastleQ = true;
+        halfMoveClock = 0;
     }
 
-    void loadFEN(const string& fen) {
-        for (int r = 0; r < 8; r++)
-            for (int c = 0; c < 8; c++)
-                grid[r][c] = '.';
-        wCastleK = wCastleQ = bCastleK = bCastleQ = false;
-
-        istringstream iss(fen);
-        string placement, turn, castling;
-        iss >> placement >> turn >> castling;
-
-        int r = 0, c = 0;
-        for (char ch : placement) {
-            if (ch == '/') { r++; c = 0; }
-            else if (isdigit(ch)) { c += (ch - '0'); }
-            else { if (r < 8 && c < 8) grid[r][c++] = ch; }
+    string toFEN() const {
+        string fen = "";
+        for (int r = 0; r < 8; r++) {
+            int empty = 0;
+            for (int c = 0; c < 8; c++) {
+                if (grid[r][c] == '.') empty++;
+                else {
+                    if (empty > 0) { fen += to_string(empty); empty = 0; }
+                    fen += grid[r][c];
+                }
+            }
+            if (empty > 0) fen += to_string(empty);
+            if (r < 7) fen += "/";
         }
-        whiteTurn = (turn == "w");
-        if (castling.find('K') != string::npos) wCastleK = true;
-        if (castling.find('Q') != string::npos) wCastleQ = true;
-        if (castling.find('k') != string::npos) bCastleK = true;
-        if (castling.find('q') != string::npos) bCastleQ = true;
+        fen += (whiteTurn ? " w " : " b ");
+        string cast = "";
+        if (wCastleK) cast += "K";
+        if (wCastleQ) cast += "Q";
+        if (bCastleK) cast += "k";
+        if (bCastleQ) cast += "q";
+        fen += (cast.empty() ? "-" : cast) + " - 0 1";
+        return fen;
     }
 
     static inline bool isWhitePiece(char p) { return p >= 'A' && p <= 'Z'; }
@@ -281,6 +321,10 @@ struct Board {
 
     void makeMove(const Move& m) {
         char p = grid[m.r1][m.c1];
+        char cap = grid[m.r2][m.c2];
+        if (toupper(p) == 'P' || cap != '.') halfMoveClock = 0;
+        else halfMoveClock++;
+
         if (p == 'K') {
             wCastleK = wCastleQ = false;
             if (m.c1 == 4 && m.c2 == 6) { grid[7][5] = 'R'; grid[7][7] = '.'; }
@@ -295,30 +339,15 @@ struct Board {
         if (m.r1 == 0 && m.c1 == 0) bCastleQ = false;
         if (m.r1 == 0 && m.c1 == 7) bCastleK = false;
 
-        if (toupper(p) == 'P' && m.c1 != m.c2 && grid[m.r2][m.c2] == '.') {
-            grid[m.r1][m.c2] = '.';
-        }
-
         grid[m.r2][m.c2] = (m.promo != 0) ? m.promo : p;
         grid[m.r1][m.c1] = '.';
         whiteTurn = !whiteTurn;
     }
 
-    void applyUCIMove(const string& uci) {
-        if (uci.size() < 4) return;
-        int c1 = uci[0] - 'a';
-        int r1 = 8 - (uci[1] - '0');
-        int c2 = uci[2] - 'a';
-        int r2 = 8 - (uci[3] - '0');
-        char promo = 0;
-        if (uci.size() >= 5) {
-            promo = whiteTurn ? toupper(uci[4]) : tolower(uci[4]);
-        }
-        makeMove({r1, c1, r2, c2, promo, false, 0});
-    }
-
     vector<Move> generateLegalMoves(bool capturesOnly = false) const {
         vector<Move> pseudo;
+        pseudo.reserve(36);
+
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
                 char p = grid[r][c];
@@ -405,6 +434,7 @@ struct Board {
         }
 
         vector<Move> legal;
+        legal.reserve(pseudo.size());
         for (const auto& m : pseudo) {
             Board copy = *this;
             copy.makeMove(m);
@@ -438,6 +468,7 @@ int extractBoardFeatures(const Board& b, int* feats, double& strategicScoreOut) 
     int wKr = 7, wKc = 4, bKr = 0, bKc = 4;
     int wUndevelopedMinors = 0, bUndevelopedMinors = 0;
     bool wQueenOut = false, bQueenOut = false;
+    int wActiveRooks = 0, bActiveRooks = 0;
 
     for (int r = 0; r < 8; r++) {
         for (int c = 0; c < 8; c++) {
@@ -461,15 +492,18 @@ int extractBoardFeatures(const Board& b, int* feats, double& strategicScoreOut) 
             if (isW) {
                 if (r == 7 && (p == 'N' || p == 'B')) wUndevelopedMinors++;
                 if (p == 'Q' && r < 6) wQueenOut = true;
+                if (p == 'R' && r < 6) wActiveRooks++;
             } else {
                 if (r == 0 && (p == 'n' || p == 'b')) bUndevelopedMinors++;
                 if (p == 'q' && r > 1) bQueenOut = true;
+                if (p == 'r' && r > 1) bActiveRooks++;
             }
 
             int pBonus = 0;
             if (up == 'P') pBonus = PST_PAWN[pstIdx];
             else if (up == 'N') pBonus = PST_KNIGHT[pstIdx];
             else if (up == 'B') pBonus = PST_BISHOP[pstIdx];
+            else if (up == 'R') pBonus = PST_ROOK[pstIdx];
             else if (up == 'Q') pBonus = PST_QUEEN[pstIdx];
             else if (up == 'K') pBonus = ((wMat + bMat) <= 18.0) ? 0 : PST_KING[pstIdx];
             pos += isW ? (pBonus / 100.0) : -(pBonus / 100.0);
@@ -481,16 +515,16 @@ int extractBoardFeatures(const Board& b, int* feats, double& strategicScoreOut) 
 
     double matDiff = wMat - bMat;
     double mopUpBonus = 0.0;
-    if (matDiff >= 3.0 && bMat <= 4.0) {
+    if (matDiff >= 3.0 && bMat <= 8.0) {
         double bCenterDist = abs(bKr - 3.5) + abs(bKc - 3.5);
         double kingDist = abs(wKr - bKr) + abs(wKc - bKc);
-        mopUpBonus += (bCenterDist * 0.45) + ((14.0 - kingDist) * 0.25);
-        if (b.isInCheck(false)) mopUpBonus += 0.60;
-    } else if (matDiff <= -3.0 && wMat <= 4.0) {
+        mopUpBonus += (bCenterDist * 0.55) + ((14.0 - kingDist) * 0.30) + (wActiveRooks * 0.85);
+        if (b.isInCheck(false)) mopUpBonus += 0.50;
+    } else if (matDiff <= -3.0 && wMat <= 8.0) {
         double wCenterDist = abs(wKr - 3.5) + abs(wKc - 3.5);
         double kingDist = abs(wKr - bKr) + abs(wKc - bKc);
-        mopUpBonus -= (wCenterDist * 0.45) + ((14.0 - kingDist) * 0.25);
-        if (b.isInCheck(true)) mopUpBonus -= 0.60;
+        mopUpBonus -= (wCenterDist * 0.55) + ((14.0 - kingDist) * 0.30) + (bActiveRooks * 0.85);
+        if (b.isInCheck(true)) mopUpBonus -= 0.50;
     }
 
     strategicScoreOut = matDiff + (pos * 0.35) + mopUpBonus;
@@ -567,9 +601,18 @@ double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool 
     }
 }
 
-Move findBestMoveAndLearn(const Board& b, Brain& brain) {
+Move choosePlannedMove(const Board& b, const Brain& brain, mt19937& rng, double& outSearchScore, double epsilon = 0.05) {
     vector<Move> moves = b.generateLegalMoves(false);
     if (moves.empty()) return {-1, -1, -1, -1, 0, false, 0};
+
+    uniform_real_distribution<double> prob(0.0, 1.0);
+    if (prob(rng) < epsilon && moves.size() > 1) {
+        uniform_int_distribution<size_t> pick(0, min<size_t>(moves.size() - 1, 3));
+        Move chosen = moves[pick(rng)];
+        Board next = b; next.makeMove(chosen);
+        outSearchScore = evaluatePosition(next, brain);
+        return chosen;
+    }
 
     Move bestMove = moves[0];
     double bestScore = b.whiteTurn ? -1e9 : 1e9;
@@ -586,16 +629,7 @@ Move findBestMoveAndLearn(const Board& b, Brain& brain) {
             if (sc < beta) beta = sc;
         }
     }
-
-    // เรียนรู้สดจากผลคำนวณ 5 ชั้น (Online Learning)
-    if (abs(bestScore) < 50.0) {
-        Board next = b; next.makeMove(bestMove);
-        int feats[32];
-        double dummy = 0.0;
-        int fCnt = extractBoardFeatures(next, feats, dummy);
-        brain.trainFromSearch(feats, fCnt, bestScore, 0.0015);
-    }
-
+    outSearchScore = bestScore;
     return bestMove;
 }
 
@@ -657,83 +691,190 @@ bool uploadWeightsToSupabase(const string& localPath) {
     return (res == CURLE_OK && (httpCode == 200 || httpCode == 201));
 }
 
+void pushArenaUpdateBatch(const string& jsonPayload) {
+    CURL* curl = curl_easy_init();
+    if (!curl) return;
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, ("apikey: " + SUPABASE_KEY).c_str());
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    headers = curl_slist_append(headers, "Prefer: resolution=merge-duplicates,return=minimal");
+
+    curl_easy_setopt(curl, CURLOPT_URL, BUFFER_REST_URL.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, jsonPayload.c_str());
+    curl_easy_perform(curl);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+}
+
+struct ArenaInstance {
+    Board board;
+    int ply = 0;
+    bool challengerIsWhite = true;
+};
+
 int main() {
     curl_global_init(CURL_GLOBAL_ALL);
-    Brain brain;
+    mt19937 mainRng(random_device{}());
+
+    Brain championBrain;
     const string localBin = "chess_ai_weights.bin";
-    if (downloadWeightsFromSupabase(localBin)) {
-        brain.loadFromFile(localBin);
+
+    if (downloadWeightsFromSupabase(localBin) && championBrain.loadFromFile(localBin)) {
+        cout << "[Cloud] Loaded Champion Gen #" << championBrain.gen << endl;
+    } else if (championBrain.loadFromFile(localBin)) {
+        cout << "[Local] Loaded Gen #" << championBrain.gen << endl;
+    } else {
+        championBrain.randomize(mainRng);
+        championBrain.saveToFile(localBin);
+        uploadWeightsToSupabase(localBin);
     }
 
-    Board board;
-    board.reset();
-    string line;
-    int movesSinceSync = 0;
+    atomic<int64_t> gamesPlayed(championBrain.totalGames);
+    int numWorkers = max(4, min(16, (int)thread::hardware_concurrency() * 2));
 
-    while (getline(cin, line)) {
-        istringstream iss(line);
-        string cmd;
-        iss >> cmd;
-
-        if (cmd == "uci") {
-            cout << "id name PersonalSwarmAI_Gen" << brain.gen << "\n";
-            cout << "id author CustomSwarm\n";
-            cout << "uciok\n" << flush;
-        } else if (cmd == "isready") {
-            cout << "readyok\n" << flush;
-        } else if (cmd == "ucinewgame") {
-            // เซฟความรู้จากเกมที่แล้ว + ดึงสมอง Gen ล่าสุดที่ Swarm เทรนเสร็จมาใช้
-            if (movesSinceSync > 0) {
-                brain.totalGames++;
-                brain.saveToFile(localBin);
-                uploadWeightsToSupabase(localBin);
-                movesSinceSync = 0;
-            }
-            if (downloadWeightsFromSupabase(localBin)) {
-                brain.loadFromFile(localBin);
-            }
-            board.reset();
-        } else if (cmd == "position") {
-            string sub;
-            iss >> sub;
-            if (sub == "startpos") {
-                board.reset();
-            } else if (sub == "fen") {
-                string fenStr, token;
-                while (iss >> token && token != "moves") {
-                    if (!fenStr.empty()) fenStr += " ";
-                    fenStr += token;
-                }
-                board.loadFEN(fenStr);
-                if (token == "moves") {
-                    string mv;
-                    while (iss >> mv) board.applyUCIMove(mv);
-                    continue;
-                }
-            }
-            string token;
-            while (iss >> token) {
-                if (token == "moves") {
-                    string mv;
-                    while (iss >> mv) board.applyUCIMove(mv);
-                }
-            }
-        } else if (cmd == "go") {
-            Move best = findBestMoveAndLearn(board, brain);
-            movesSinceSync++;
-            if (movesSinceSync >= 15) {
-                brain.saveToFile(localBin);
-                uploadWeightsToSupabase(localBin);
-                movesSinceSync = 0;
-            }
-            cout << "bestmove " << best.toUCI() << "\n" << flush;
-        } else if (cmd == "quit") {
-            if (movesSinceSync > 0) {
-                brain.saveToFile(localBin);
-                uploadWeightsToSupabase(localBin);
-            }
-            break;
+    for (int cycle = 0; cycle < GENS_PER_JOB; cycle++) {
+        vector<Brain> challengers(NUM_ARENAS, championBrain);
+        for (int i = 1; i < NUM_ARENAS; i++) {
+            mt19937 tRng(mainRng() + i * 1337 + cycle * 97);
+            challengers[i].mutate(tRng, 0.03, 0.025);
         }
+
+        vector<ArenaInstance> arenas(NUM_ARENAS);
+        vector<int> arenaScores(NUM_ARENAS, 0);
+        vector<string> latestFens(NUM_ARENAS);
+        vector<double> latestEvals(NUM_ARENAS, 0.0);
+        mutex stateMutex;
+
+        for (int i = 0; i < NUM_ARENAS; i++) {
+            arenas[i].board.reset();
+            arenas[i].ply = 0;
+            arenas[i].challengerIsWhite = (i % 2 == 0);
+            latestFens[i] = arenas[i].board.toFEN();
+        }
+
+        auto startTime = chrono::steady_clock::now();
+        vector<thread> workers;
+        for (int w = 0; w < numWorkers; w++) {
+            workers.emplace_back([&, w]() {
+                mt19937 rng(random_device{}() + w * 7919 + cycle * 31);
+                int feats[32];
+                double dummyMat = 0.0;
+
+                while (true) {
+                    if (chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - startTime).count() >= SECONDS_PER_GEN) break;
+
+                    for (int id = w; id < NUM_ARENAS; id += numWorkers) {
+                        if (chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - startTime).count() >= SECONDS_PER_GEN) break;
+
+                        ArenaInstance& ar = arenas[id];
+                        bool isChallengerTurn = (ar.board.whiteTurn == ar.challengerIsWhite);
+                        Brain& activeBrain = isChallengerTurn ? challengers[id] : championBrain;
+
+                        double deepEval = 0.0;
+                        Move m = choosePlannedMove(ar.board, activeBrain, rng, deepEval, 0.05);
+
+                        bool gameEnded = false;
+                        int resultPoints = 0;
+
+                        if (m.r1 == -1 || ar.ply >= 120 || ar.board.halfMoveClock >= 50) {
+                            gameEnded = true;
+                            if (m.r1 == -1 && ar.board.isInCheck(ar.board.whiteTurn)) {
+                                bool whiteWon = !ar.board.whiteTurn;
+                                resultPoints = (whiteWon == ar.challengerIsWhite) ? 6 : -4;
+                            } else {
+                                double finalEv = evaluatePosition(ar.board, championBrain);
+                                if (ar.challengerIsWhite && finalEv > 4.0) resultPoints = -1;
+                                else if (!ar.challengerIsWhite && finalEv < -4.0) resultPoints = -1;
+                                else if (ar.challengerIsWhite && finalEv > 1.2) resultPoints = 1;
+                                else if (!ar.challengerIsWhite && finalEv < -1.2) resultPoints = 1;
+                            }
+                        } else {
+                            ar.board.makeMove(m);
+                            ar.ply++;
+
+                            if (isChallengerTurn && id > 0 && abs(deepEval) < 50.0) {
+                                int fCnt = extractBoardFeatures(ar.board, feats, dummyMat);
+                                challengers[id].trainFromSearch(feats, fCnt, deepEval, 0.001);
+                            }
+                        }
+
+                        {
+                            lock_guard<mutex> lock(stateMutex);
+                            if (gameEnded) {
+                                arenaScores[id] += resultPoints;
+                                gamesPlayed++;
+                                ar.board.reset();
+                                ar.ply = 0;
+                                ar.challengerIsWhite = !ar.challengerIsWhite;
+                            }
+                            latestFens[id] = ar.board.toFEN();
+                            latestEvals[id] = deepEval;
+                        }
+                    }
+                }
+            });
+        }
+
+        thread reporter([&]() {
+            this_thread::sleep_for(chrono::milliseconds(300));
+            while (true) {
+                if (chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - startTime).count() >= SECONDS_PER_GEN) break;
+
+                string json = "[";
+                int64_t curGames = gamesPlayed.load();
+                {
+                    lock_guard<mutex> lock(stateMutex);
+                    for (int i = 0; i < NUM_ARENAS; i++) {
+                        if (latestFens[i].empty()) continue;
+                        if (json.size() > 1) json += ",";
+                        json += "{\"slot_id\":" + to_string(i + 1) +
+                                ",\"fen\":\"" + latestFens[i] + " |G:" + to_string(championBrain.gen) + "|M:" + to_string(curGames) + "\"" +
+                                ",\"score\":" + to_string(latestEvals[i]) + "}";
+                    }
+                }
+                json += "]";
+                if (json.size() > 5) pushArenaUpdateBatch(json);
+                this_thread::sleep_for(chrono::milliseconds(900));
+            }
+        });
+
+        for (auto& t : workers) t.join();
+        reporter.join();
+
+        vector<int> ranked(NUM_ARENAS);
+        for (int i = 0; i < NUM_ARENAS; i++) ranked[i] = i;
+        sort(ranked.begin(), ranked.end(), [&](int a, int b) { return arenaScores[a] > arenaScores[b]; });
+
+        int topK = 10;
+        Brain nextGenBrain;
+        nextGenBrain.gen = championBrain.gen + 1;
+        nextGenBrain.magic = 20261216;
+        nextGenBrain.totalGames = gamesPlayed.load();
+
+        double totalWeight = 0.0;
+        for (int k = 0; k < topK; k++) {
+            double w = (topK - k);
+            totalWeight += w;
+            const Brain& elite = challengers[ranked[k]];
+            for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) nextGenBrain.weightsIH[i] += elite.weightsIH[i] * w;
+            for (int j = 0; j < HIDDEN_SIZE; j++) {
+                nextGenBrain.weightsHO[j] += elite.weightsHO[j] * w;
+                nextGenBrain.hiddenBias[j] += elite.hiddenBias[j] * w;
+            }
+            nextGenBrain.outputBias += elite.outputBias * w;
+        }
+
+        for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) nextGenBrain.weightsIH[i] /= totalWeight;
+        for (int j = 0; j < HIDDEN_SIZE; j++) {
+            nextGenBrain.weightsHO[j] /= totalWeight;
+            nextGenBrain.hiddenBias[j] /= totalWeight;
+        }
+        nextGenBrain.outputBias /= totalWeight;
+
+        championBrain = nextGenBrain;
+        championBrain.saveToFile(localBin);
+        uploadWeightsToSupabase(localBin);
     }
 
     curl_global_cleanup();
