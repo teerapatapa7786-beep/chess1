@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstring>
 #include <ctime>
+#include <chrono>
 #include <curl/curl.h>
 
 using namespace std;
@@ -18,7 +19,6 @@ const string BIN_UPLOAD_URL = SUPABASE_URL + "/storage/v1/object/public/ai-model
 
 const int INPUT_SIZE = 768;
 const int HIDDEN_SIZE = 128;
-const int SEARCH_DEPTH = 3;
 
 const int PST_PAWN[64] = {
      0,  0,  0,  0,  0,  0,  0,  0,
@@ -178,6 +178,10 @@ struct Move {
     char promo;
     bool isCapture;
     int scoreGuess;
+
+    bool operator==(const Move& o) const {
+        return r1 == o.r1 && c1 == o.c1 && r2 == o.r2 && c2 == o.c2 && promo == o.promo;
+    }
 
     string toUCI() const {
         if (r1 < 0) return "0000";
@@ -340,6 +344,7 @@ struct Board {
 
     vector<Move> generateLegalMoves(bool capturesOnly = false) const {
         vector<Move> pseudo;
+        pseudo.reserve(36);
         for (int r = 0; r < 8; r++) {
             for (int c = 0; c < 8; c++) {
                 char p = grid[r][c];
@@ -426,6 +431,7 @@ struct Board {
         }
 
         vector<Move> legal;
+        legal.reserve(pseudo.size());
         for (const auto& m : pseudo) {
             Board copy = *this;
             copy.makeMove(m);
@@ -537,7 +543,27 @@ double evaluatePosition(const Board& b, const Brain& brain) {
     return (out * 0.45) + (strategicScore * 0.60);
 }
 
-double quiescenceSearch(const Board& b, double alpha, double beta, bool maximizingWhite, const Brain& brain, int qDepth = 0) {
+struct SearchControl {
+    chrono::steady_clock::time_point startTime;
+    int maxMillis;
+    bool timeUp;
+    uint64_t nodes;
+
+    bool checkTime() {
+        if ((nodes & 1023) == 0) {
+            auto elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - startTime).count();
+            if (elapsed >= maxMillis) {
+                timeUp = true;
+            }
+        }
+        return timeUp;
+    }
+};
+
+double quiescenceSearch(const Board& b, double alpha, double beta, bool maximizingWhite, const Brain& brain, SearchControl& sc, int qDepth = 0) {
+    sc.nodes++;
+    if (sc.checkTime()) return 0.0;
+
     double standPat = evaluatePosition(b, brain);
     if (qDepth >= 2) return standPat;
     if (maximizingWhite) {
@@ -545,7 +571,8 @@ double quiescenceSearch(const Board& b, double alpha, double beta, bool maximizi
         if (standPat > alpha) alpha = standPat;
         for (const auto& m : b.generateLegalMoves(true)) {
             Board next = b; next.makeMove(m);
-            double score = quiescenceSearch(next, alpha, beta, false, brain, qDepth + 1);
+            double score = quiescenceSearch(next, alpha, beta, false, brain, sc, qDepth + 1);
+            if (sc.timeUp) return alpha;
             if (score >= beta) return beta;
             if (score > alpha) alpha = score;
         }
@@ -555,7 +582,8 @@ double quiescenceSearch(const Board& b, double alpha, double beta, bool maximizi
         if (standPat < beta) beta = standPat;
         for (const auto& m : b.generateLegalMoves(true)) {
             Board next = b; next.makeMove(m);
-            double score = quiescenceSearch(next, alpha, beta, true, brain, qDepth + 1);
+            double score = quiescenceSearch(next, alpha, beta, true, brain, sc, qDepth + 1);
+            if (sc.timeUp) return beta;
             if (score <= alpha) return alpha;
             if (score < beta) beta = score;
         }
@@ -571,13 +599,16 @@ bool isRepeatedPosition(const string& key, const vector<string>& history) {
     return count >= 1;
 }
 
-double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool maximizingWhite, const Brain& brain, vector<string>& pathHistory) {
+double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool maximizingWhite, const Brain& brain, vector<string>& pathHistory, SearchControl& sc) {
+    sc.nodes++;
+    if (sc.checkTime()) return 0.0;
+
     string key = b.getPositionKey();
     if (isRepeatedPosition(key, pathHistory)) {
         return 0.0;
     }
 
-    if (depth == 0) return quiescenceSearch(b, alpha, beta, maximizingWhite, brain, 0);
+    if (depth == 0) return quiescenceSearch(b, alpha, beta, maximizingWhite, brain, sc, 0);
     vector<Move> moves = b.generateLegalMoves(false);
     if (moves.empty()) {
         if (b.isInCheck(b.whiteTurn)) return b.whiteTurn ? (-999.0 - depth) : (999.0 + depth);
@@ -589,7 +620,8 @@ double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool 
         double maxEval = -1e9;
         for (const auto& m : moves) {
             Board next = b; next.makeMove(m);
-            double ev = minimaxSearch(next, depth - 1, alpha, beta, false, brain, pathHistory);
+            double ev = minimaxSearch(next, depth - 1, alpha, beta, false, brain, pathHistory, sc);
+            if (sc.timeUp) { pathHistory.pop_back(); return maxEval; }
             if (ev > maxEval) maxEval = ev;
             if (ev > alpha) alpha = ev;
             if (beta <= alpha) break;
@@ -600,7 +632,8 @@ double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool 
         double minEval = 1e9;
         for (const auto& m : moves) {
             Board next = b; next.makeMove(m);
-            double ev = minimaxSearch(next, depth - 1, alpha, beta, true, brain, pathHistory);
+            double ev = minimaxSearch(next, depth - 1, alpha, beta, true, brain, pathHistory, sc);
+            if (sc.timeUp) { pathHistory.pop_back(); return minEval; }
             if (ev < minEval) minEval = ev;
             if (ev < beta) beta = ev;
             if (beta <= alpha) break;
@@ -610,36 +643,65 @@ double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool 
     }
 }
 
-Move findBestMoveAndLearn(const Board& b, Brain& brain, const vector<string>& gameHistory) {
+Move findBestMoveAdaptive(const Board& b, Brain& brain, const vector<string>& gameHistory, int timeBudgetMs, int maxDepthLimit) {
     vector<Move> moves = b.generateLegalMoves(false);
     if (moves.empty()) return {-1, -1, -1, -1, 0, false, 0};
+    if (moves.size() == 1) return moves[0];
 
-    Move bestMove = moves[0];
-    double bestScore = b.whiteTurn ? -1e9 : 1e9;
-    double alpha = -1e9, beta = 1e9;
-    vector<string> pathHistory = gameHistory;
+    SearchControl sc;
+    sc.startTime = chrono::steady_clock::now();
+    sc.maxMillis = timeBudgetMs;
+    sc.timeUp = false;
+    sc.nodes = 0;
 
-    for (const auto& m : moves) {
-        Board next = b; next.makeMove(m);
-        double sc = minimaxSearch(next, SEARCH_DEPTH - 1, alpha, beta, !b.whiteTurn, brain, pathHistory);
-        if (b.whiteTurn) {
-            if (sc > bestScore) { bestScore = sc; bestMove = m; }
-            if (sc > alpha) alpha = sc;
+    Move globalBestMove = moves[0];
+    double globalBestScore = 0.0;
+
+    // Iterative Deepening: ค่อยๆ เพิ่มความลึกจาก 2 -> 3 -> 4 -> 5 ตามเวลาที่มี
+    for (int currentDepth = 2; currentDepth <= maxDepthLimit; currentDepth++) {
+        // ย้ายตาเดินที่ดีที่สุดจากรอบก่อนหน้ามาไว้ตัวแรกสุดเพื่อเร่งความเร็ว Alpha-Beta Pruning
+        auto it = find(moves.begin(), moves.end(), globalBestMove);
+        if (it != moves.end() && it != moves.begin()) {
+            rotate(moves.begin(), it, it + 1);
+        }
+
+        Move iterBestMove = moves[0];
+        double iterBestScore = b.whiteTurn ? -1e9 : 1e9;
+        double alpha = -1e9, beta = 1e9;
+        vector<string> pathHistory = gameHistory;
+
+        for (const auto& m : moves) {
+            Board next = b; next.makeMove(m);
+            double score = minimaxSearch(next, currentDepth - 1, alpha, beta, !b.whiteTurn, brain, pathHistory, sc);
+            if (sc.timeUp) break;
+
+            if (b.whiteTurn) {
+                if (score > iterBestScore) { iterBestScore = score; iterBestMove = m; }
+                if (score > alpha) alpha = score;
+            } else {
+                if (score < iterBestScore) { iterBestScore = score; iterBestMove = m; }
+                if (score < beta) beta = score;
+            }
+        }
+
+        if (!sc.timeUp) {
+            globalBestMove = iterBestMove;
+            globalBestScore = iterBestScore;
+            if (abs(globalBestScore) > 900.0) break; // เจอทางรุกจนแล้ว หยุดคิดทันที
         } else {
-            if (sc < bestScore) { bestScore = sc; bestMove = m; }
-            if (sc < beta) beta = sc;
+            break;
         }
     }
 
-    if (abs(bestScore) < 50.0 && bestScore != 0.0) {
-        Board next = b; next.makeMove(bestMove);
+    if (abs(globalBestScore) < 50.0 && globalBestScore != 0.0) {
+        Board next = b; next.makeMove(globalBestMove);
         int feats[32];
         double dummy = 0.0;
         int fCnt = extractBoardFeatures(next, feats, dummy);
-        brain.trainFromSearch(feats, fCnt, bestScore, 0.0015);
+        brain.trainFromSearch(feats, fCnt, globalBestScore, 0.0015);
     }
 
-    return bestMove;
+    return globalBestMove;
 }
 
 size_t writeFileCallback(void* ptr, size_t size, size_t nmemb, FILE* stream) {
@@ -775,7 +837,46 @@ int main() {
                 }
             }
         } else if (cmd == "go") {
-            Move best = findBestMoveAndLearn(board, brain, gameHistory);
+            int wtime = 60000, btime = 60000, winc = 0, binc = 0, movetime = -1;
+            string tok;
+            while (iss >> tok) {
+                if (tok == "wtime") iss >> wtime;
+                else if (tok == "btime") iss >> btime;
+                else if (tok == "winc") iss >> winc;
+                else if (tok == "binc") iss >> binc;
+                else if (tok == "movetime") iss >> movetime;
+            }
+
+            int timeBudgetMs = 800;
+            int maxDepthLimit = 4;
+
+            if (movetime > 0) {
+                timeBudgetMs = max(100, movetime - 50);
+                maxDepthLimit = (timeBudgetMs >= 1000) ? 5 : 4;
+            } else {
+                int myTime = board.whiteTurn ? wtime : btime;
+                int myInc = board.whiteTurn ? winc : binc;
+
+                if (myTime < 15000) {
+                    // เหลือเวลาน้อยกว่า 15 วินาที -> เดินไวสุดขีดกันเวลาหมด
+                    timeBudgetMs = 150;
+                    maxDepthLimit = 3;
+                } else if (myTime < 75000) {
+                    // เกม Bullet (1+0, 2+1) -> คิด ~0.3 - 0.5 วินาที (ความลึก 3-4 ชั้น)
+                    timeBudgetMs = max(200, (myTime / 45) + (myInc / 2));
+                    maxDepthLimit = 4;
+                } else if (myTime < 200000) {
+                    // เกม Blitz (3+2) -> คิด ~1.0 - 1.5 วินาที (ความลึก 4 ชั้นเต็ม)
+                    timeBudgetMs = max(600, (myTime / 40) + (myInc / 2));
+                    maxDepthLimit = 4;
+                } else {
+                    // เกมยาว (5+3, Rapid 10+0 ขึ้นไป) -> คิด ~2.0 - 3.5 วินาที (ความลึกสูงสุด 5 ชั้น!)
+                    timeBudgetMs = min(3500, max(1200, (myTime / 35) + (myInc / 2)));
+                    maxDepthLimit = 5;
+                }
+            }
+
+            Move best = findBestMoveAdaptive(board, brain, gameHistory, timeBudgetMs, maxDepthLimit);
             movesSinceSync++;
             if (movesSinceSync >= 15) {
                 brain.saveToFile(localBin);
