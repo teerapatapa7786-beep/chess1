@@ -26,7 +26,9 @@ const string BUFFER_REST_URL = SUPABASE_URL + "/rest/v1/chess_training_buffer?on
 const int NUM_ARENAS = 250;
 const int INPUT_SIZE = 768;
 const int HIDDEN_SIZE = 128;
-const int SEARCH_DEPTH = 2; // คิดหลัก 2 ตา + Quiescence 2 ชั้น = มองลึก 4 ตาในจังหวะปะทะ (เร็วและไม่ค้าง)
+const int SEARCH_DEPTH = 2;          // คิดหลัก 2 ตา + Quiescence 2 ชั้น = มองลึก 4 ตาในจังหวะปะทะ
+const int SECONDS_PER_GEN = 120;     // อัปเกรด Gen ใหม่ทุกๆ 2 นาที (120 วินาที)
+const int GENS_PER_JOB = 12;         // เทรนต่อเนื่อง 12 Gen รวดต่อการกด Start 1 ครั้ง (รวม 24 นาที)
 
 // ==========================================
 // ตารางคะแนนยุทธศาสตร์ตำแหน่ง (Piece-Square Tables)
@@ -524,7 +526,6 @@ double evaluatePosition(const Board& b, const Brain& brain) {
     return (out * 0.55) + (matAndPos * 0.50);
 }
 
-// Quiescence Search 2 ชั้น (เร็วมาก ไม่ค้าง แต่มองเห็นการกินแลกหมากจนจบ)
 double quiescenceSearch(const Board& b, double alpha, double beta, bool maximizingWhite, const Brain& brain, int qDepth = 0) {
     double standPat = evaluatePosition(b, brain);
     if (qDepth >= 2) return standPat;
@@ -632,7 +633,7 @@ Move choosePlannedMove(const Board& b, const Brain& brain, mt19937& rng, double&
 }
 
 // ==========================================
-// ระบบเชื่อมต่อ Supabase (CURL - แก้ 401 ใช้เฉพาะ apikey)
+// ระบบเชื่อมต่อ Supabase (CURL)
 // ==========================================
 size_t writeFileCallback(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     return fwrite(ptr, size, nmemb, stream);
@@ -707,7 +708,7 @@ void pushArenaUpdateBatch(const string& jsonPayload) {
 }
 
 // ==========================================
-// Main Loop: 250 กระดานคู่ขนาน (ไม่ค้าง + วิ่งพร้อมกันทันที)
+// Main Loop: เทรนต่อเนื่องหลาย Gen ไม่หยุดกลางคัน
 // ==========================================
 struct ArenaInstance {
     Board board;
@@ -732,160 +733,161 @@ int main() {
         cout << "[Init] Created new Gen #1 Brain" << endl;
     }
 
-    vector<Brain> challengers(NUM_ARENAS, championBrain);
-    for (int i = 1; i < NUM_ARENAS; i++) {
-        mt19937 tRng(mainRng() + i * 1337);
-        challengers[i].mutate(tRng, 0.03, 0.025);
-    }
-
-    vector<ArenaInstance> arenas(NUM_ARENAS);
-    vector<int> arenaScores(NUM_ARENAS, 0);
-    vector<string> latestFens(NUM_ARENAS);
-    vector<double> latestEvals(NUM_ARENAS, 0.0);
-    mutex stateMutex;
     atomic<int64_t> gamesPlayed(championBrain.totalGames);
-
-    for (int i = 0; i < NUM_ARENAS; i++) {
-        arenas[i].board.reset();
-        arenas[i].ply = 0;
-        arenas[i].challengerIsWhite = (i % 2 == 0);
-        latestFens[i] = arenas[i].board.toFEN();
-    }
-
-    auto startTime = chrono::steady_clock::now();
-    const int RUN_SECONDS = 300;
-
     int numWorkers = max(4, min(16, (int)thread::hardware_concurrency() * 2));
-    cout << "[Swarm] Starting 250 Arenas on " << numWorkers << " fast worker threads..." << endl;
 
-    vector<thread> workers;
-    for (int w = 0; w < numWorkers; w++) {
-        workers.emplace_back([&, w]() {
-            mt19937 rng(random_device{}() + w * 7919);
-            int feats[32];
-            double dummyMat = 0.0;
+    // วนลูปวิวัฒนาการต่อเนื่อง GENS_PER_JOB รอบ (12 Gen รวดไม่หยุด)
+    for (int cycle = 0; cycle < GENS_PER_JOB; cycle++) {
+        vector<Brain> challengers(NUM_ARENAS, championBrain);
+        for (int i = 1; i < NUM_ARENAS; i++) {
+            mt19937 tRng(mainRng() + i * 1337 + cycle * 97);
+            challengers[i].mutate(tRng, 0.03, 0.025);
+        }
 
+        vector<ArenaInstance> arenas(NUM_ARENAS);
+        vector<int> arenaScores(NUM_ARENAS, 0);
+        vector<string> latestFens(NUM_ARENAS);
+        vector<double> latestEvals(NUM_ARENAS, 0.0);
+        mutex stateMutex;
+
+        for (int i = 0; i < NUM_ARENAS; i++) {
+            arenas[i].board.reset();
+            arenas[i].ply = 0;
+            arenas[i].challengerIsWhite = (i % 2 == 0);
+            latestFens[i] = arenas[i].board.toFEN();
+        }
+
+        auto startTime = chrono::steady_clock::now();
+        cout << "[Cycle " << (cycle + 1) << "/" << GENS_PER_JOB << "] Training Gen #" << championBrain.gen << " for " << SECONDS_PER_GEN << "s..." << endl;
+
+        vector<thread> workers;
+        for (int w = 0; w < numWorkers; w++) {
+            workers.emplace_back([&, w]() {
+                mt19937 rng(random_device{}() + w * 7919 + cycle * 31);
+                int feats[32];
+                double dummyMat = 0.0;
+
+                while (true) {
+                    auto now = chrono::steady_clock::now();
+                    if (chrono::duration_cast<chrono::seconds>(now - startTime).count() >= SECONDS_PER_GEN) break;
+
+                    for (int id = w; id < NUM_ARENAS; id += numWorkers) {
+                        if (chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - startTime).count() >= SECONDS_PER_GEN) break;
+
+                        ArenaInstance& ar = arenas[id];
+                        bool isChallengerTurn = (ar.board.whiteTurn == ar.challengerIsWhite);
+                        Brain& activeBrain = isChallengerTurn ? challengers[id] : championBrain;
+
+                        double deepEval = 0.0;
+                        Move m = choosePlannedMove(ar.board, activeBrain, rng, deepEval, 0.06);
+
+                        bool gameEnded = false;
+                        int resultPoints = 0;
+
+                        if (m.r1 == -1 || ar.ply >= 120 || ar.board.halfMoveClock >= 50) {
+                            gameEnded = true;
+                            if (m.r1 == -1 && ar.board.isInCheck(ar.board.whiteTurn)) {
+                                bool whiteWon = !ar.board.whiteTurn;
+                                resultPoints = (whiteWon == ar.challengerIsWhite) ? 4 : -3;
+                            } else {
+                                double finalEv = evaluatePosition(ar.board, championBrain);
+                                if (ar.challengerIsWhite && finalEv > 1.2) resultPoints = 1;
+                                else if (!ar.challengerIsWhite && finalEv < -1.2) resultPoints = 1;
+                                else if (ar.challengerIsWhite && finalEv < -1.2) resultPoints = -1;
+                                else if (!ar.challengerIsWhite && finalEv > 1.2) resultPoints = -1;
+                            }
+                        } else {
+                            ar.board.makeMove(m);
+                            ar.ply++;
+
+                            if (isChallengerTurn && id > 0 && abs(deepEval) < 50.0) {
+                                int fCnt = extractBoardFeatures(ar.board, feats, dummyMat);
+                                challengers[id].trainFromSearch(feats, fCnt, deepEval, 0.001);
+                            }
+                        }
+
+                        {
+                            lock_guard<mutex> lock(stateMutex);
+                            if (gameEnded) {
+                                arenaScores[id] += resultPoints;
+                                gamesPlayed++;
+                                ar.board.reset();
+                                ar.ply = 0;
+                                ar.challengerIsWhite = !ar.challengerIsWhite;
+                            }
+                            latestFens[id] = ar.board.toFEN();
+                            latestEvals[id] = deepEval;
+                        }
+                    }
+                }
+            });
+        }
+
+        thread reporter([&]() {
+            this_thread::sleep_for(chrono::milliseconds(300));
             while (true) {
                 auto now = chrono::steady_clock::now();
-                if (chrono::duration_cast<chrono::seconds>(now - startTime).count() >= RUN_SECONDS) break;
+                if (chrono::duration_cast<chrono::seconds>(now - startTime).count() >= SECONDS_PER_GEN) break;
 
-                for (int id = w; id < NUM_ARENAS; id += numWorkers) {
-                    if (chrono::duration_cast<chrono::seconds>(chrono::steady_clock::now() - startTime).count() >= RUN_SECONDS) break;
-
-                    ArenaInstance& ar = arenas[id];
-                    bool isChallengerTurn = (ar.board.whiteTurn == ar.challengerIsWhite);
-                    Brain& activeBrain = isChallengerTurn ? challengers[id] : championBrain;
-
-                    double deepEval = 0.0;
-                    Move m = choosePlannedMove(ar.board, activeBrain, rng, deepEval, 0.06);
-
-                    bool gameEnded = false;
-                    int resultPoints = 0;
-
-                    if (m.r1 == -1 || ar.ply >= 120 || ar.board.halfMoveClock >= 50) {
-                        gameEnded = true;
-                        if (m.r1 == -1 && ar.board.isInCheck(ar.board.whiteTurn)) {
-                            bool whiteWon = !ar.board.whiteTurn;
-                            resultPoints = (whiteWon == ar.challengerIsWhite) ? 4 : -3;
-                        } else {
-                            double finalEv = evaluatePosition(ar.board, championBrain);
-                            if (ar.challengerIsWhite && finalEv > 1.2) resultPoints = 1;
-                            else if (!ar.challengerIsWhite && finalEv < -1.2) resultPoints = 1;
-                            else if (ar.challengerIsWhite && finalEv < -1.2) resultPoints = -1;
-                            else if (!ar.challengerIsWhite && finalEv > 1.2) resultPoints = -1;
-                        }
-                    } else {
-                        ar.board.makeMove(m);
-                        ar.ply++;
-
-                        if (isChallengerTurn && id > 0 && abs(deepEval) < 50.0) {
-                            int fCnt = extractBoardFeatures(ar.board, feats, dummyMat);
-                            challengers[id].trainFromSearch(feats, fCnt, deepEval, 0.001);
-                        }
-                    }
-
-                    {
-                        lock_guard<mutex> lock(stateMutex);
-                        if (gameEnded) {
-                            arenaScores[id] += resultPoints;
-                            gamesPlayed++;
-                            ar.board.reset();
-                            ar.ply = 0;
-                            ar.challengerIsWhite = !ar.challengerIsWhite;
-                        }
-                        latestFens[id] = ar.board.toFEN();
-                        latestEvals[id] = deepEval;
+                string json = "[";
+                int64_t curGames = gamesPlayed.load();
+                {
+                    lock_guard<mutex> lock(stateMutex);
+                    for (int i = 0; i < NUM_ARENAS; i++) {
+                        if (latestFens[i].empty()) continue;
+                        if (json.size() > 1) json += ",";
+                        json += "{\"slot_id\":" + to_string(i + 1) +
+                                ",\"fen\":\"" + latestFens[i] + " |G:" + to_string(championBrain.gen) + "|M:" + to_string(curGames) + "\"" +
+                                ",\"score\":" + to_string(latestEvals[i]) + "}";
                     }
                 }
+                json += "]";
+                if (json.size() > 5) pushArenaUpdateBatch(json);
+                this_thread::sleep_for(chrono::milliseconds(900));
             }
         });
-    }
 
-    thread reporter([&]() {
-        this_thread::sleep_for(chrono::milliseconds(300));
-        while (true) {
-            auto now = chrono::steady_clock::now();
-            if (chrono::duration_cast<chrono::seconds>(now - startTime).count() >= RUN_SECONDS) break;
+        for (auto& t : workers) t.join();
+        reporter.join();
 
-            string json = "[";
-            int64_t curGames = gamesPlayed.load();
-            {
-                lock_guard<mutex> lock(stateMutex);
-                for (int i = 0; i < NUM_ARENAS; i++) {
-                    if (latestFens[i].empty()) continue;
-                    if (json.size() > 1) json += ",";
-                    json += "{\"slot_id\":" + to_string(i + 1) +
-                            ",\"fen\":\"" + latestFens[i] + " |G:" + to_string(championBrain.gen) + "|M:" + to_string(curGames) + "\"" +
-                            ",\"score\":" + to_string(latestEvals[i]) + "}";
-                }
+        // Top-10 Elitism Crossover
+        vector<int> ranked(NUM_ARENAS);
+        for (int i = 0; i < NUM_ARENAS; i++) ranked[i] = i;
+        sort(ranked.begin(), ranked.end(), [&](int a, int b) {
+            return arenaScores[a] > arenaScores[b];
+        });
+
+        int topK = 10;
+        Brain nextGenBrain;
+        nextGenBrain.gen = championBrain.gen + 1;
+        nextGenBrain.totalGames = gamesPlayed.load();
+
+        double totalWeight = 0.0;
+        for (int k = 0; k < topK; k++) {
+            double w = (topK - k);
+            totalWeight += w;
+            const Brain& elite = challengers[ranked[k]];
+            for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) nextGenBrain.weightsIH[i] += elite.weightsIH[i] * w;
+            for (int j = 0; j < HIDDEN_SIZE; j++) {
+                nextGenBrain.weightsHO[j] += elite.weightsHO[j] * w;
+                nextGenBrain.hiddenBias[j] += elite.hiddenBias[j] * w;
             }
-            json += "]";
-            if (json.size() > 5) pushArenaUpdateBatch(json);
-            this_thread::sleep_for(chrono::milliseconds(900));
+            nextGenBrain.outputBias += elite.outputBias * w;
         }
-    });
 
-    for (auto& t : workers) t.join();
-    reporter.join();
-
-    // Top-10 Elitism Crossover
-    vector<int> ranked(NUM_ARENAS);
-    for (int i = 0; i < NUM_ARENAS; i++) ranked[i] = i;
-    sort(ranked.begin(), ranked.end(), [&](int a, int b) {
-        return arenaScores[a] > arenaScores[b];
-    });
-
-    int topK = 10;
-    Brain nextGenBrain;
-    nextGenBrain.gen = championBrain.gen + 1;
-    nextGenBrain.totalGames = gamesPlayed.load();
-
-    double totalWeight = 0.0;
-    for (int k = 0; k < topK; k++) {
-        double w = (topK - k);
-        totalWeight += w;
-        const Brain& elite = challengers[ranked[k]];
-        for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) nextGenBrain.weightsIH[i] += elite.weightsIH[i] * w;
+        for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) nextGenBrain.weightsIH[i] /= totalWeight;
         for (int j = 0; j < HIDDEN_SIZE; j++) {
-            nextGenBrain.weightsHO[j] += elite.weightsHO[j] * w;
-            nextGenBrain.hiddenBias[j] += elite.hiddenBias[j] * w;
+            nextGenBrain.weightsHO[j] /= totalWeight;
+            nextGenBrain.hiddenBias[j] /= totalWeight;
         }
-        nextGenBrain.outputBias += elite.outputBias * w;
-    }
+        nextGenBrain.outputBias /= totalWeight;
 
-    for (int i = 0; i < INPUT_SIZE * HIDDEN_SIZE; i++) nextGenBrain.weightsIH[i] /= totalWeight;
-    for (int j = 0; j < HIDDEN_SIZE; j++) {
-        nextGenBrain.weightsHO[j] /= totalWeight;
-        nextGenBrain.hiddenBias[j] /= totalWeight;
-    }
-    nextGenBrain.outputBias /= totalWeight;
-
-    cout << "[Evolution] Top-10 Crossover Complete! Best Arena #" << (ranked[0] + 1)
-         << " (Score: " << arenaScores[ranked[0]] << ") -> Gen #" << nextGenBrain.gen << endl;
-
-    nextGenBrain.saveToFile(localBin);
-    if (uploadWeightsToSupabase(localBin)) {
-        cout << "[Cloud] Uploaded Gen #" << nextGenBrain.gen << " (" << nextGenBrain.totalGames << " games) successfully!" << endl;
+        championBrain = nextGenBrain;
+        championBrain.saveToFile(localBin);
+        if (uploadWeightsToSupabase(localBin)) {
+            cout << "[Evolution] Promoted & Uploaded Gen #" << championBrain.gen
+                 << " (" << championBrain.totalGames << " games)!" << endl;
+        }
     }
 
     curl_global_cleanup();
