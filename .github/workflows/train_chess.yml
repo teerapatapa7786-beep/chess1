@@ -1,26 +1,79 @@
-name: 24/7 Chess AI Trainer
+name: Run Lichess Swarm Bot
 
 on:
-  schedule:
-    - cron: '0 */6 * * *'
   workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'ระยะเวลาเปิดบอทออนไลน์ (นาที)'
+        required: true
+        default: '30'
 
 jobs:
-  train:
+  run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
     steps:
-      - name: Checkout Code
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Install libcurl & Compile C++
+      - name: Install Dependencies & Compile UCI Bot
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev
-          g++ -O3 -pthread main.cpp -lcurl -o chess_trainer
+          sudo apt-get install -y g++ libcurl4-openssl-dev python3-pip
+          g++ -O3 uci_bot.cpp -lcurl -o swarm_bot
+          chmod +x swarm_bot
 
-      - name: Run Training Session (5.5 Hours)
+      - name: Upgrade Account to BOT (if not already)
         env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
         run: |
-          timeout 19800s ./chess_trainer || true
+          curl -s -X POST https://lichess.org/api/bot/account/upgrade \
+            -H "Authorization: Bearer $LICHESS_TOKEN" || true
+
+      - name: Setup lichess-bot Bridge
+        env:
+          LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
+        run: |
+          git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git
+          cp swarm_bot lichess-bot/engines/
+          cd lichess-bot
+          pip3 install -r requirements.txt
+          cat <<EOF > config.yml
+          token: "$LICHESS_TOKEN"
+          url: "https://lichess.org/"
+          engine:
+            dir: "./engines/"
+            name: "swarm_bot"
+            working_dir: ""
+            protocol: "uci"
+            ponder: false
+            polyglot:
+              enabled: false
+            draw_or_resign:
+              resign_enabled: false
+              offer_draw_enabled: false
+          challenge:
+            concurrency: 1
+            sort_by: "best"
+            accept_bot: true
+            only_bot: false
+            max_increment: 180
+            min_increment: 0
+            max_base: 315360000
+            min_base: 0
+            variants:
+              - standard
+            time_controls:
+              - bullet
+              - blitz
+              - rapid
+            modes:
+              - casual
+              - rated
+          EOF
+
+      - name: Start Bot Online
+        run: |
+          cd lichess-bot
+          timeout "${{ github.event.inputs.duration_minutes }}m" python3 lichess-bot.py || true
