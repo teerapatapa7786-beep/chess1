@@ -1,18 +1,33 @@
-name: Run Lichess Swarm Bot
+name: Run Hybrid Swarm 250 + Lichess Bot
 
 on:
   workflow_dispatch:
     inputs:
       duration_minutes:
-        description: 'ระยะเวลาเปิดบอทออนไลน์ (นาที)'
+        description: 'ระยะเวลาเปิดบอท Lichess ออนไลน์ (นาที)'
         required: true
         default: '30'
 
 jobs:
-  run-bot:
+  swarm-trainer:
+    name: Train 250 Arenas (Supabase Sync)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Compile & Run 250 Swarm Arenas
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libcurl4-openssl-dev
+          g++ -O3 -pthread main.cpp -lcurl -o swarm_trainer
+          ./swarm_trainer
+
+  lichess-live-bot:
+    name: Live Lichess Bot (gobblechess)
     runs-on: ubuntu-latest
     timeout-minutes: 60
-
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -24,14 +39,10 @@ jobs:
           g++ -O3 uci_bot.cpp -lcurl -o swarm_bot
           chmod +x swarm_bot
 
-      - name: Upgrade Account to BOT (if not already)
+      - name: Upgrade Account to BOT
         env:
           LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
         run: |
-          if [ -z "$LICHESS_TOKEN" ]; then
-            echo "ERROR: LICHESS_TOKEN is empty! Please set it in GitHub Secrets."
-            exit 1
-          fi
           curl -i -s -X POST https://lichess.org/api/bot/account/upgrade \
             -H "Authorization: Bearer $LICHESS_TOKEN"
 
@@ -82,14 +93,12 @@ jobs:
           matchmaking:
             allow_matchmaking: true
             challenge_variant: "standard"
-            challenge_timeout: 15
+            challenge_timeout: 30
             challenge_initial_time:
-              - 60
               - 180
               - 300
             challenge_increment:
               - 0
-              - 1
               - 2
             opponent_min_rating: 600
             opponent_max_rating: 2200
@@ -103,7 +112,12 @@ jobs:
           sed -i 's/^          //' config.yml
           sed -i "s/PLACEHOLDER_TOKEN/$LICHESS_TOKEN/g" config.yml
 
-      - name: Start Bot Online
+      - name: Start Bot Online (Auto-Restart Loop)
         run: |
           cd lichess-bot
-          timeout "${{ github.event.inputs.duration_minutes }}m" python3 lichess-bot.py
+          END_TIME=$((SECONDS + ${{ github.event.inputs.duration_minutes }} * 60))
+          while [ $SECONDS -lt $END_TIME ]; do
+            REM=$((END_TIME - SECONDS))
+            timeout "${REM}s" python3 lichess-bot.py || true
+            sleep 3
+          done
