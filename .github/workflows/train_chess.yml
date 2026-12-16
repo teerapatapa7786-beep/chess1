@@ -28,20 +28,26 @@ jobs:
         env:
           LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
         run: |
-          curl -s -X POST https://lichess.org/api/bot/account/upgrade \
-            -H "Authorization: Bearer $LICHESS_TOKEN" || true
+          if [ -z "$LICHESS_TOKEN" ]; then
+            echo "ERROR: LICHESS_TOKEN is empty! Please set it in GitHub Secrets."
+            exit 1
+          fi
+          curl -i -s -X POST https://lichess.org/api/bot/account/upgrade \
+            -H "Authorization: Bearer $LICHESS_TOKEN"
 
       - name: Setup lichess-bot Bridge
         env:
           LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
         run: |
           git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git
+          mkdir -p lichess-bot/engines
           cp swarm_bot lichess-bot/engines/
           cd lichess-bot
           pip3 install -r requirements.txt
-          cat <<EOF > config.yml
-          token: "$LICHESS_TOKEN"
+          cat << 'EOF' > config.yml
+          token: "PLACEHOLDER_TOKEN"
           url: "https://lichess.org/"
+
           engine:
             dir: "./engines/"
             name: "swarm_bot"
@@ -53,6 +59,7 @@ jobs:
             draw_or_resign:
               resign_enabled: false
               offer_draw_enabled: false
+
           challenge:
             concurrency: 1
             sort_by: "best"
@@ -71,9 +78,30 @@ jobs:
             modes:
               - casual
               - rated
+
+          matchmaking:
+            allow_matchmaking: true
+            challenge_variant: "standard"
+            challenge_timeout: 30
+            challenge_initial_time:
+              - 180
+              - 300
+            challenge_increment:
+              - 0
+              - 2
+            opponent_min_rating: 600
+            opponent_max_rating: 1600
+            opponent_rating_difference: 400
+            rating_preference: "none"
+            opponent_allow_tos_violation: false
+            challenge_mode: "rated"
+            challenge_filter: "none"
+            include_challenge_block_list: false
           EOF
+          sed -i 's/^          //' config.yml
+          sed -i "s/PLACEHOLDER_TOKEN/$LICHESS_TOKEN/g" config.yml
 
       - name: Start Bot Online
         run: |
           cd lichess-bot
-          timeout "${{ github.event.inputs.duration_minutes }}m" python3 lichess-bot.py || true
+          timeout "${{ github.event.inputs.duration_minutes }}m" python3 lichess-bot.py
