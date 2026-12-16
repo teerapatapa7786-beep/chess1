@@ -82,16 +82,18 @@ jobs:
           matchmaking:
             allow_matchmaking: true
             challenge_variant: "standard"
-            challenge_timeout: 30
+            challenge_timeout: 15
             challenge_initial_time:
+              - 60
               - 180
               - 300
             challenge_increment:
               - 0
+              - 1
               - 2
             opponent_min_rating: 600
-            opponent_max_rating: 1600
-            opponent_rating_difference: 400
+            opponent_max_rating: 2200
+            opponent_rating_difference: 800
             rating_preference: "none"
             opponent_allow_tos_violation: false
             challenge_mode: "rated"
