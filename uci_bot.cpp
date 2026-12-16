@@ -12,7 +12,9 @@
 using namespace std;
 
 const string SUPABASE_URL = "https://gpitzmqazekwouyoaldf.supabase.co";
+const string SUPABASE_KEY = "sb_publishable_l079aqke2WAMAPQHbp7Oxw_dApVVFGe";
 const string BIN_DOWNLOAD_URL = SUPABASE_URL + "/storage/v1/object/public/ai-models/chess_ai_weights.bin";
+const string BIN_UPLOAD_URL = SUPABASE_URL + "/storage/v1/object/public/ai-models/chess_ai_weights.bin";
 
 const int INPUT_SIZE = 768;
 const int HIDDEN_SIZE = 128;
@@ -82,10 +84,52 @@ struct Brain {
     int32_t magic;
     int64_t totalGames;
 
-    Brain() : outputBias(0.0), gen(1), magic(0), totalGames(0) {
+    Brain() : outputBias(0.0), gen(1), magic(20261216), totalGames(0) {
         memset(weightsIH, 0, sizeof(weightsIH));
         memset(weightsHO, 0, sizeof(weightsHO));
         memset(hiddenBias, 0, sizeof(hiddenBias));
+    }
+
+    void trainFromSearch(const int* feats, int featCount, double targetEval, double lr = 0.0015) {
+        double hiddenAct[HIDDEN_SIZE];
+        double pred = outputBias;
+
+        for (int j = 0; j < HIDDEN_SIZE; j++) {
+            double sum = hiddenBias[j];
+            for (int k = 0; k < featCount; k++) sum += weightsIH[feats[k] * HIDDEN_SIZE + j];
+            double x = max(-3.0, min(3.0, sum));
+            double x2 = x * x;
+            hiddenAct[j] = x * (27.0 + x2) / (27.0 + 9.0 * x2);
+            pred += hiddenAct[j] * weightsHO[j];
+        }
+
+        double error = max(-2.0, min(2.0, targetEval - pred));
+        outputBias += lr * error;
+
+        for (int j = 0; j < HIDDEN_SIZE; j++) {
+            double dHidden = error * weightsHO[j] * (1.0 - hiddenAct[j] * hiddenAct[j]);
+            weightsHO[j] += lr * error * hiddenAct[j];
+            hiddenBias[j] += lr * dHidden;
+            for (int k = 0; k < featCount; k++) {
+                weightsIH[feats[k] * HIDDEN_SIZE + j] += lr * dHidden;
+            }
+        }
+    }
+
+    bool saveToFile(const string& filename) const {
+        ofstream out(filename, ios::binary | ios::trunc);
+        if (!out) return false;
+        int32_t saveGen = max(1, gen);
+        int32_t saveMagic = 20261216;
+        out.write(reinterpret_cast<const char*>(weightsIH), sizeof(weightsIH));
+        out.write(reinterpret_cast<const char*>(weightsHO), sizeof(weightsHO));
+        out.write(reinterpret_cast<const char*>(hiddenBias), sizeof(hiddenBias));
+        out.write(reinterpret_cast<const char*>(&outputBias), sizeof(outputBias));
+        out.write(reinterpret_cast<const char*>(&saveGen), sizeof(saveGen));
+        out.write(reinterpret_cast<const char*>(&saveMagic), sizeof(saveMagic));
+        out.write(reinterpret_cast<const char*>(&totalGames), sizeof(totalGames));
+        out.flush();
+        return out.good();
     }
 
     bool loadFromFile(const string& filename) {
@@ -102,9 +146,17 @@ struct Brain {
         in.read(reinterpret_cast<char*>(hiddenBias), sizeof(hiddenBias));
         in.read(reinterpret_cast<char*>(&outputBias), sizeof(outputBias));
         if (fileSize >= weightsSize + 16) {
-            in.read(reinterpret_cast<char*>(&gen), sizeof(gen));
-            in.read(reinterpret_cast<char*>(&magic), sizeof(magic));
-            in.read(reinterpret_cast<char*>(&totalGames), sizeof(totalGames));
+            int32_t loadedGen = 1;
+            int32_t loadedMagic = 0;
+            int64_t loadedGames = 0;
+            in.read(reinterpret_cast<char*>(&loadedGen), sizeof(loadedGen));
+            in.read(reinterpret_cast<char*>(&loadedMagic), sizeof(loadedMagic));
+            in.read(reinterpret_cast<char*>(&loadedGames), sizeof(loadedGames));
+            if (loadedGen >= gen) {
+                gen = loadedGen;
+                totalGames = max(totalGames, loadedGames);
+            }
+            magic = 20261216;
         }
         return true;
     }
@@ -380,8 +432,7 @@ int pieceToPlane(char p) {
     }
 }
 
-double evaluatePosition(const Board& b, const Brain& brain) {
-    int feats[32];
+int extractBoardFeatures(const Board& b, int* feats, double& strategicScoreOut) {
     int featCount = 0;
     double wMat = 0.0, bMat = 0.0, pos = 0.0;
     int wKr = 7, wKc = 4, bKr = 0, bKc = 4;
@@ -442,7 +493,15 @@ double evaluatePosition(const Board& b, const Brain& brain) {
         if (b.isInCheck(true)) mopUpBonus -= 0.60;
     }
 
-    double strategicScore = matDiff + (pos * 0.35) + mopUpBonus;
+    strategicScoreOut = matDiff + (pos * 0.35) + mopUpBonus;
+    return featCount;
+}
+
+double evaluatePosition(const Board& b, const Brain& brain) {
+    int feats[32];
+    double strategicScore = 0.0;
+    int featCount = extractBoardFeatures(b, feats, strategicScore);
+
     double out = brain.outputBias;
     for (int j = 0; j < HIDDEN_SIZE; j++) {
         double sum = brain.hiddenBias[j];
@@ -508,7 +567,7 @@ double minimaxSearch(const Board& b, int depth, double alpha, double beta, bool 
     }
 }
 
-Move findBestMove(const Board& b, const Brain& brain) {
+Move findBestMoveAndLearn(const Board& b, Brain& brain) {
     vector<Move> moves = b.generateLegalMoves(false);
     if (moves.empty()) return {-1, -1, -1, -1, 0, false, 0};
 
@@ -527,11 +586,26 @@ Move findBestMove(const Board& b, const Brain& brain) {
             if (sc < beta) beta = sc;
         }
     }
+
+    // เรียนรู้สดจากผลคำนวณ 5 ชั้น (Online Learning)
+    if (abs(bestScore) < 50.0) {
+        Board next = b; next.makeMove(bestMove);
+        int feats[32];
+        double dummy = 0.0;
+        int fCnt = extractBoardFeatures(next, feats, dummy);
+        brain.trainFromSearch(feats, fCnt, bestScore, 0.0015);
+    }
+
     return bestMove;
 }
 
 size_t writeFileCallback(void* ptr, size_t size, size_t nmemb, FILE* stream) {
     return fwrite(ptr, size, nmemb, stream);
+}
+
+size_t discardResponseCallback(void* ptr, size_t size, size_t nmemb, string* data) {
+    data->append((char*)ptr, size * nmemb);
+    return size * nmemb;
 }
 
 bool downloadWeightsFromSupabase(const string& localPath) {
@@ -553,19 +627,48 @@ bool downloadWeightsFromSupabase(const string& localPath) {
     return (res == CURLE_OK && httpCode == 200);
 }
 
+bool uploadWeightsToSupabase(const string& localPath) {
+    ifstream in(localPath, ios::binary);
+    if (!in) return false;
+    vector<char> buf((istreambuf_iterator<char>(in)), istreambuf_iterator<char>());
+
+    CURL* curl = curl_easy_init();
+    if (!curl) return false;
+
+    string respBody;
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, ("apikey: " + SUPABASE_KEY).c_str());
+    headers = curl_slist_append(headers, "Content-Type: application/octet-stream");
+    headers = curl_slist_append(headers, "x-upsert: true");
+    headers = curl_slist_append(headers, "Cache-Control: max-age=0");
+
+    curl_easy_setopt(curl, CURLOPT_URL, BIN_UPLOAD_URL.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, buf.data());
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, buf.size());
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, discardResponseCallback);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &respBody);
+
+    CURLcode res = curl_easy_perform(curl);
+    long httpCode = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return (res == CURLE_OK && (httpCode == 200 || httpCode == 201));
+}
+
 int main() {
     curl_global_init(CURL_GLOBAL_ALL);
     Brain brain;
     const string localBin = "chess_ai_weights.bin";
     if (downloadWeightsFromSupabase(localBin)) {
         brain.loadFromFile(localBin);
-    } else {
-        brain.loadFromFile(localBin);
     }
 
     Board board;
     board.reset();
     string line;
+    int movesSinceSync = 0;
 
     while (getline(cin, line)) {
         istringstream iss(line);
@@ -579,6 +682,16 @@ int main() {
         } else if (cmd == "isready") {
             cout << "readyok\n" << flush;
         } else if (cmd == "ucinewgame") {
+            // เซฟความรู้จากเกมที่แล้ว + ดึงสมอง Gen ล่าสุดที่ Swarm เทรนเสร็จมาใช้
+            if (movesSinceSync > 0) {
+                brain.totalGames++;
+                brain.saveToFile(localBin);
+                uploadWeightsToSupabase(localBin);
+                movesSinceSync = 0;
+            }
+            if (downloadWeightsFromSupabase(localBin)) {
+                brain.loadFromFile(localBin);
+            }
             board.reset();
         } else if (cmd == "position") {
             string sub;
@@ -606,9 +719,19 @@ int main() {
                 }
             }
         } else if (cmd == "go") {
-            Move best = findBestMove(board, brain);
+            Move best = findBestMoveAndLearn(board, brain);
+            movesSinceSync++;
+            if (movesSinceSync >= 15) {
+                brain.saveToFile(localBin);
+                uploadWeightsToSupabase(localBin);
+                movesSinceSync = 0;
+            }
             cout << "bestmove " << best.toUCI() << "\n" << flush;
         } else if (cmd == "quit") {
+            if (movesSinceSync > 0) {
+                brain.saveToFile(localBin);
+                uploadWeightsToSupabase(localBin);
+            }
             break;
         }
     }
