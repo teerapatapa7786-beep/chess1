@@ -23,6 +23,9 @@ const int HIDDEN_SIZE = 128;
 const double INF_SCORE = 100000.0;
 const double MATE_SCORE = 90000.0;
 
+int OPTION_MULTIPV = 1;
+bool OPTION_PONDER = false;
+
 const int PST_PAWN[64] = {
      0,  0,  0,  0,  0,  0,  0,  0,
     60, 60, 60, 65, 65, 60, 60, 60,
@@ -236,7 +239,7 @@ struct TTEntry {
     Move bestMove;
 };
 
-const size_t TT_SIZE = 1 << 18;
+const size_t TT_SIZE = 1 << 19;
 vector<TTEntry> TT(TT_SIZE);
 
 Move COUNTERMOVE_TABLE[64][64];
@@ -551,7 +554,6 @@ struct Board {
                     } else if (cap || promo != 0) {
                         int seeVal = staticExchangeEval(m);
                         if (seeVal >= 0) {
-                            // ระบบตัดอนาคต: ถ้ากินเบี้ยแล้วไม่เสียอะไรเลย (SEE >= 0) ให้ความสำคัญสูง
                             int pawnBonus = (toupper(target) == 'P') ? 25000 : 0;
                             m.scoreGuess = 100000 + seeVal * 10 + pawnBonus;
                         } else {
@@ -687,7 +689,6 @@ int extractBoardFeatures(const Board& b, int* feats, double& strategicScoreOut) 
                 if (isW && (wPinned & (1ULL << sq))) threatScore -= val * 0.25;
                 if (!isW && (bPinned & (1ULL << sq))) threatScore += val * 0.25;
 
-                // ตรรกะห้ามพลาด: ตรวจจับตัวหมากยืนลอย / โดนเล็งกินฟรี
                 int attackerVal = b.getSmallestAttackerValue(r, c, !isW);
                 if (attackerVal > 0) {
                     int defenderVal = b.getSmallestAttackerValue(r, c, isW);
@@ -701,12 +702,8 @@ int extractBoardFeatures(const Board& b, int* feats, double& strategicScoreOut) 
                 }
             }
 
-            // ระบบตัดอนาคต: ลงโทษเบี้ยศัตรูที่หลุดข้ามแดนมาเตรียมโปรโมต (แถว 5-7)
-            if (p == 'P' && r <= 3) {
-                pos += (4 - r) * 0.25; // ขาวมีเบี้ยสูง ตัดอนาคตดำ
-            } else if (p == 'p' && r >= 4) {
-                pos -= (r - 3) * 0.25; // ดำมีเบี้ยสูง ขาวต้องรีบกินตัดอนาคต!
-            }
+            if (p == 'P' && r <= 3) pos += (4 - r) * 0.25;
+            else if (p == 'p' && r >= 4) pos -= (r - 3) * 0.25;
 
             if (isW) {
                 if (r == 7 && (p == 'N' || p == 'B')) wUndevelopedMinors++;
@@ -796,9 +793,11 @@ struct SearchControl {
     chrono::steady_clock::time_point startTime;
     int maxMillis;
     bool timeUp;
+    bool isPondering;
     uint64_t nodes;
 
     bool checkTime() {
+        if (isPondering) return false;
         if ((nodes & 1023) == 0) {
             auto elapsed = chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - startTime).count();
             if (elapsed >= maxMillis) timeUp = true;
@@ -985,33 +984,26 @@ double pvsSearch(const Board& b, int depth, int ply, double alpha, double beta, 
     return bestScore;
 }
 
-// =========================================================================
-// ฟังก์ชันเสริม: ตรรกะห้ามพลาด + ตัดอนาคตกินเบี้ยฟรี (Root Tactical Filter)
-// =========================================================================
 double computeTacticalRuleBonus(const Board& b, const Move& m) {
     double bonus = 0.0;
     char target = b.grid[m.r2][m.c2];
     int seeVal = m.isCapture ? b.staticExchangeEval(m) : 0;
 
-    // 1. ระบบตัดอนาคต: กินเบี้ยฟรีเมื่อไม่เสียอะไรเลย (SEE >= 0)
     if (m.isCapture && toupper(target) == 'P' && seeVal >= 0) {
         bonus += 0.65;
-        // ถ้าเป็นเบี้ยคู่แข่งที่เดินสูงข้ามครึ่งกระดานมาแล้ว (อันตราย) บวกเพิ่มอีก
         if ((b.whiteTurn && m.r2 >= 4) || (!b.whiteTurn && m.r2 <= 3)) {
             bonus += 0.45;
         }
     }
 
-    // 2. ระบบตรรกะห้ามพลาด: ห้ามเดินไปให้เขากินฟรี (SEE < -100)
     if (m.isCapture && seeVal < -100) {
-        bonus -= 3.5; // บทลงโทษหนักกันเดินแลกหมากพลาด
+        bonus -= 3.5;
     }
 
     Board next = b;
     next.makeMove(m);
     bool weAreWhite = b.whiteTurn;
 
-    // 3. เช็กหลังเดินเสร็จว่าตัวหมากราคาแพงของเรา (N, B, R, Q) ยืนลอยโดนกินฟรีไหม
     for (int r = 0; r < 8; r++) {
         for (int c = 0; c < 8; c++) {
             char p = next.grid[r][c];
@@ -1024,9 +1016,9 @@ double computeTacticalRuleBonus(const Board& b, const Move& m) {
             if (attVal > 0) {
                 int defVal = next.getSmallestAttackerValue(r, c, weAreWhite);
                 if (defVal == 0) {
-                    bonus -= (myVal / 100.0) * 0.70; // ห้ามทิ้งตัวใหญ่ยืนลอยเด็ดขาด
+                    bonus -= (myVal / 100.0) * 0.70;
                 } else if (attVal < myVal) {
-                    bonus -= ((myVal - attVal) / 100.0) * 0.55; // ห้ามโดนตัวเล็กกว่าขู่
+                    bonus -= ((myVal - attVal) / 100.0) * 0.55;
                 }
             }
         }
@@ -1035,93 +1027,98 @@ double computeTacticalRuleBonus(const Board& b, const Move& m) {
     return bonus;
 }
 
-Move findBestMovePro(const Board& b, Brain& brain, const vector<uint64_t>& gameHistory, int timeBudgetMs, int maxDepthLimit) {
+Move getPonderMoveFromTT(const Board& b, const Move& bestMove) {
+    if (!bestMove.isValid()) return Move();
+    Board next = b;
+    next.makeMove(bestMove);
+    uint64_t nextKey = next.computeZobrist();
+    TTEntry& entry = TT[nextKey & (TT_SIZE - 1)];
+    if (entry.key == nextKey && entry.bestMove.isValid()) {
+        return entry.bestMove;
+    }
+    return Move();
+}
+
+struct SearchResult {
+    Move bestMove;
+    Move ponderMove;
+};
+
+SearchResult findBestMoveProMultiPV(const Board& b, Brain& brain, const vector<uint64_t>& gameHistory,
+                                    int timeBudgetMs, int maxDepthLimit, int multiPVCount, bool isPonderMode) {
     vector<Move> rootMoves = b.generateLegalMoves(false);
-    if (rootMoves.empty()) return Move();
-    if (rootMoves.size() == 1) return rootMoves[0];
+    if (rootMoves.empty()) return {Move(), Move()};
+    if (rootMoves.size() == 1) return {rootMoves[0], Move()};
 
     SearchControl sc;
     sc.startTime = chrono::steady_clock::now();
     sc.maxMillis = timeBudgetMs;
     sc.timeUp = false;
+    sc.isPondering = isPonderMode;
     sc.nodes = 0;
 
+    int activeMultiPV = max(1, min((int)rootMoves.size(), multiPVCount));
     Move globalBestMove = rootMoves[0];
     double globalBestScore = 0.0;
 
     for (int currentDepth = 2; currentDepth <= maxDepthLimit; currentDepth++) {
-        double alpha = -INF_SCORE;
-        double beta = INF_SCORE;
-        double delta = 0.35;
+        vector<pair<double, Move>> scoredMoves;
+        vector<uint64_t> pathHistory = gameHistory;
 
-        if (currentDepth >= 3 && abs(globalBestScore) < MATE_SCORE - 100) {
-            alpha = globalBestScore - delta;
-            beta = globalBestScore + delta;
+        auto it = find(rootMoves.begin(), rootMoves.end(), globalBestMove);
+        if (it != rootMoves.end() && it != rootMoves.begin()) {
+            rotate(rootMoves.begin(), it, it + 1);
         }
 
-        while (true) {
-            auto it = find(rootMoves.begin(), rootMoves.end(), globalBestMove);
-            if (it != rootMoves.end() && it != rootMoves.begin()) {
-                rotate(rootMoves.begin(), it, it + 1);
-            }
+        for (size_t i = 0; i < rootMoves.size(); i++) {
+            const Move& m = rootMoves[i];
+            int movingPlane = pieceToPlane(b.grid[m.r1][m.c1]);
+            Board next = b;
+            next.makeMove(m);
 
-            Move iterBestMove = rootMoves[0];
-            double iterBestScore = -INF_SCORE;
-            double localAlpha = alpha;
-            vector<uint64_t> pathHistory = gameHistory;
-
-            for (size_t i = 0; i < rootMoves.size(); i++) {
-                const Move& m = rootMoves[i];
-                int movingPlane = pieceToPlane(b.grid[m.r1][m.c1]);
-                Board next = b;
-                next.makeMove(m);
-
-                double score = 0.0;
-                if (i == 0) {
-                    score = -pvsSearch(next, currentDepth - 1, 1, -beta, -localAlpha, brain, pathHistory, sc, m, movingPlane);
-                } else {
-                    score = -pvsSearch(next, currentDepth - 1, 1, -localAlpha - 1e-4, -localAlpha, brain, pathHistory, sc, m, movingPlane);
-                    if (!sc.timeUp && score > localAlpha && score < beta) {
-                        score = -pvsSearch(next, currentDepth - 1, 1, -beta, -localAlpha, brain, pathHistory, sc, m, movingPlane);
-                    }
-                }
-
-                if (sc.timeUp) break;
-
-                // ผสานคะแนนจากระบบ "ตรรกะห้ามพลาด + ตัดอนาคตกินเบี้ยฟรี" (ยกเว้นตาบังคับรุกจน)
-                if (abs(score) < MATE_SCORE - 100) {
-                    score += computeTacticalRuleBonus(b, m);
-                }
-
-                if (score > iterBestScore) {
-                    iterBestScore = score;
-                    iterBestMove = m;
-                }
-                if (score > localAlpha) {
-                    localAlpha = score;
-                }
-                if (localAlpha >= beta) break;
-            }
+            double alpha = -INF_SCORE;
+            double beta = INF_SCORE;
+            double score = -pvsSearch(next, currentDepth - 1, 1, -beta, -alpha, brain, pathHistory, sc, m, movingPlane);
 
             if (sc.timeUp) break;
 
-            if (iterBestScore <= alpha) {
-                alpha = max(-INF_SCORE, alpha - delta);
-                delta *= 2.5;
-                continue;
+            if (abs(score) < MATE_SCORE - 100) {
+                score += computeTacticalRuleBonus(b, m);
             }
-            if (iterBestScore >= beta) {
-                beta = min(INF_SCORE, beta + delta);
-                delta *= 2.5;
-                continue;
-            }
-
-            globalBestMove = iterBestMove;
-            globalBestScore = iterBestScore;
-            break;
+            scoredMoves.push_back({score, m});
         }
 
-        if (sc.timeUp || abs(globalBestScore) > MATE_SCORE - 100) {
+        if (sc.timeUp) break;
+
+        sort(scoredMoves.begin(), scoredMoves.end(), [](const pair<double, Move>& a, const pair<double, Move>& b) {
+            return a.first > b.first;
+        });
+
+        for (size_t i = 0; i < scoredMoves.size(); i++) {
+            rootMoves[i] = scoredMoves[i].second;
+        }
+
+        globalBestMove = scoredMoves[0].second;
+        globalBestScore = scoredMoves[0].first;
+
+        long long elapsedMs = max(1LL, (long long)chrono::duration_cast<chrono::milliseconds>(chrono::steady_clock::now() - sc.startTime).count());
+        for (int pvIdx = 0; pvIdx < activeMultiPV && pvIdx < (int)scoredMoves.size(); pvIdx++) {
+            double scVal = scoredMoves[pvIdx].first;
+            int cp = (int)round(scVal * 100.0);
+            Move pvMove = scoredMoves[pvIdx].second;
+            Move pvReply = getPonderMoveFromTT(b, pvMove);
+
+            cout << "info depth " << currentDepth
+                 << " multipv " << (pvIdx + 1)
+                 << " score cp " << cp
+                 << " nodes " << sc.nodes
+                 << " time " << elapsedMs
+                 << " pv " << pvMove.toUCI();
+            if (pvReply.isValid()) cout << " " << pvReply.toUCI();
+            cout << "\n" << flush;
+        }
+
+        if (abs(globalBestScore) > MATE_SCORE - 100) {
             break;
         }
     }
@@ -1136,7 +1133,8 @@ Move findBestMovePro(const Board& b, Brain& brain, const vector<uint64_t>& gameH
         brain.trainFromSearch(feats, fCnt, whiteTarget, 0.0015);
     }
 
-    return globalBestMove;
+    Move ponderMove = OPTION_PONDER ? getPonderMoveFromTT(b, globalBestMove) : Move();
+    return {globalBestMove, ponderMove};
 }
 
 size_t writeFileCallback(void* ptr, size_t size, size_t nmemb, FILE* stream) {
@@ -1224,7 +1222,17 @@ int main() {
         if (cmd == "uci") {
             cout << "id name PersonalSwarmAI_Pro_Gen" << brain.gen << "\n";
             cout << "id author CustomSwarm\n";
+            cout << "option name MultiPV type spin default 1 min 1 max 5\n";
+            cout << "option name Ponder type check default false\n";
             cout << "uciok\n" << flush;
+        } else if (cmd == "setoption") {
+            string tok, name, val;
+            while (iss >> tok) {
+                if (tok == "name") iss >> name;
+                else if (tok == "value") iss >> val;
+            }
+            if (name == "MultiPV") OPTION_MULTIPV = max(1, min(5, stoi(val)));
+            else if (name == "Ponder") OPTION_PONDER = (val == "true" || val == "1");
         } else if (cmd == "isready") {
             cout << "readyok\n" << flush;
         } else if (cmd == "ucinewgame") {
@@ -1278,6 +1286,7 @@ int main() {
             }
         } else if (cmd == "go") {
             int wtime = 60000, btime = 60000, winc = 0, binc = 0, movetime = -1;
+            bool isPonder = false;
             string tok;
             while (iss >> tok) {
                 if (tok == "wtime") iss >> wtime;
@@ -1285,41 +1294,52 @@ int main() {
                 else if (tok == "winc") iss >> winc;
                 else if (tok == "binc") iss >> binc;
                 else if (tok == "movetime") iss >> movetime;
+                else if (tok == "ponder") isPonder = true;
             }
 
-            int timeBudgetMs = 800;
-            int maxDepthLimit = 6;
+            int timeBudgetMs = 1000;
+            int maxDepthLimit = 7;
+            int runMultiPV = OPTION_MULTIPV;
 
             if (movetime > 0) {
-                timeBudgetMs = max(100, movetime - 50);
-                maxDepthLimit = (timeBudgetMs >= 1000) ? 7 : 5;
+                timeBudgetMs = max(150, movetime - 50);
+                maxDepthLimit = (timeBudgetMs >= 1500) ? 8 : 6;
             } else {
                 int myTime = board.whiteTurn ? wtime : btime;
                 int myInc = board.whiteTurn ? winc : binc;
 
                 if (myTime < 15000) {
-                    timeBudgetMs = 150;
-                    maxDepthLimit = 4;
-                } else if (myTime < 75000) {
-                    timeBudgetMs = max(250, (myTime / 45) + (myInc / 2));
+                    timeBudgetMs = 200;
                     maxDepthLimit = 5;
-                } else if (myTime < 200000) {
-                    timeBudgetMs = max(700, (myTime / 40) + (myInc / 2));
-                    maxDepthLimit = 6;
-                } else {
-                    timeBudgetMs = min(3500, max(1400, (myTime / 35) + (myInc / 2)));
+                    runMultiPV = min(1, OPTION_MULTIPV);
+                } else if (myTime < 130000) {
+                    timeBudgetMs = max(350, (myTime / 35) + (int)(myInc * 0.65));
                     maxDepthLimit = 7;
+                    runMultiPV = min(2, OPTION_MULTIPV);
+                } else if (myTime < 250000) {
+                    timeBudgetMs = min(4500, max(900, (myTime / 30) + (int)(myInc * 0.70)));
+                    maxDepthLimit = 8;
+                    runMultiPV = OPTION_MULTIPV;
+                } else {
+                    timeBudgetMs = min(6000, max(1800, (myTime / 28) + (int)(myInc * 0.75)));
+                    maxDepthLimit = 9;
+                    runMultiPV = OPTION_MULTIPV;
                 }
             }
 
-            Move best = findBestMovePro(board, brain, gameHistory, timeBudgetMs, maxDepthLimit);
+            SearchResult res = findBestMoveProMultiPV(board, brain, gameHistory, timeBudgetMs, maxDepthLimit, runMultiPV, isPonder);
             movesSinceSync++;
             if (movesSinceSync >= 15) {
                 brain.saveToFile(localBin);
                 uploadWeightsToSupabase(localBin);
                 movesSinceSync = 0;
             }
-            cout << "bestmove " << best.toUCI() << "\n" << flush;
+
+            cout << "bestmove " << res.bestMove.toUCI();
+            if (OPTION_PONDER && res.ponderMove.isValid()) {
+                cout << " ponder " << res.ponderMove.toUCI();
+            }
+            cout << "\n" << flush;
         } else if (cmd == "quit") {
             if (movesSinceSync > 0) {
                 brain.saveToFile(localBin);
