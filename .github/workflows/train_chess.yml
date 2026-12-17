@@ -1,41 +1,31 @@
-engine:
-  dir: "./"
-  name: "uci_bot"
-  protocol: "uci"
-  uci_options:
-    MultiPV: 1          # แนะนำ 1 เมื่อรัน 10 กระดานพร้อมกันเพื่อไม่ให้แย่ง CPU จนธงตก
-    Ponder: false       # ปิด Ponder เมื่อแข่งพร้อมกันหลายกระดาน
+name: Train Chess AI Swarm
 
-challenge:
-  concurrency: 10       # แข่งพร้อมกันได้สูงสุด 10 กระดาน!
-  sort_by: "best"
-  accept_bot: true
-  only_bot: false
-  max_increment: 180
-  min_increment: 0
-  max_base: 3600        # รับได้ยาวสุดถึง 60 นาที
-  min_base: 15          # รับได้เร็วสุดถึง 15 วินาที (Ultra/Hyper Bullet)
-  variants:
-    - standard
-  time_controls:
-    - bullet            # 1+0, 2+1 ฯลฯ
-    - blitz             # 3+0, 3+2, 5+0, 5+3 ฯลฯ
-    - rapid             # 10+0, 10+5, 15+10 ฯลฯ
-    - classical         # 30+0, 30+20 ฯลฯ
-  modes:
-    - casual
-    - rated
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'main.cpp'
+      - '.github/workflows/train_chess.yml'
+  workflow_dispatch:
 
-matchmaking:
-  allow_matchmaking: true
-  challenge_variant: "random"
-  challenge_timeout: 30
-  challenge_initial_time: 180   # 3 นาที (หรือเปลี่ยนเป็น 60, 300, 600 ได้)
-  challenge_increment: 2        # +2 วินาที
-  challenge_days: null
-  opponent_min_rating: 600
-  opponent_max_rating: 2600
-  opponent_rating_difference: 400
-  rating_preference: "none"
-  challenge_mode: "rated"
-  challenge_filter: "none"
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libcurl4-openssl-dev
+
+      - name: Compile main.cpp
+        run: |
+          g++ -O3 -march=native -pthread -fopenmp main.cpp -o train_chess -lcurl
+
+      - name: Run 200-Board Swarm Training
+        run: |
+          ./train_chess
