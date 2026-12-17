@@ -1,0 +1,96 @@
+name: Run Lichess Bot (10 Concurrent Games)
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'uci_bot.cpp'
+      - '.github/workflows/lichess_bot.yml'
+  workflow_dispatch:
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ libcurl4-openssl-dev git
+
+      - name: Compile uci_bot.cpp
+        run: |
+          g++ -O3 -march=native uci_bot.cpp -o uci_bot -lcurl
+          chmod +x uci_bot
+
+      - name: Clone lichess-bot and install requirements
+        run: |
+          git clone --depth 1 https://github.com/lichess-bot-devs/lichess-bot.git
+          pip install -r lichess-bot/requirements.txt
+          cp uci_bot lichess-bot/uci_bot
+
+      - name: Create config.yml for 10 Concurrent Games & All Time Controls
+        env:
+          LICHESS_TOKEN: ${{ secrets.LICHESS_TOKEN }}
+        run: |
+          cat <<EOF > lichess-bot/config.yml
+          token: "${LICHESS_TOKEN}"
+          url: "https://lichess.org/"
+
+          engine:
+            dir: "./"
+            name: "uci_bot"
+            protocol: "uci"
+            ponder: false
+            uci_options:
+              MultiPV: 1
+              Ponder: false
+
+          challenge:
+            concurrency: 10
+            sort_by: "best"
+            accept_bot: true
+            only_bot: false
+            max_increment: 180
+            min_increment: 0
+            max_base: 3600
+            min_base: 15
+            variants:
+              - standard
+            time_controls:
+              - bullet
+              - blitz
+              - rapid
+              - classical
+            modes:
+              - casual
+              - rated
+
+          matchmaking:
+            allow_matchmaking: true
+            challenge_variant: "random"
+            challenge_timeout: 30
+            challenge_initial_time: 180
+            challenge_increment: 2
+            challenge_days: null
+            opponent_min_rating: 600
+            opponent_max_rating: 2600
+            opponent_rating_difference: 400
+            rating_preference: "none"
+            challenge_mode: "rated"
+            challenge_filter: "none"
+          EOF
+
+      - name: Start Bot Online
+        working-directory: lichess-bot
+        run: |
+          python lichess-bot.py -v
