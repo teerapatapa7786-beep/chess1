@@ -1,4 +1,4 @@
-name: Train Chess AI Swarm
+name: Train Chess AI Swarm (200 Boards)
 
 on:
   push:
