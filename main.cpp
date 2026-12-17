@@ -20,7 +20,7 @@ const string BIN_DOWNLOAD_URL = SUPABASE_URL + "/storage/v1/object/public/ai-mod
 const string BIN_UPLOAD_URL = SUPABASE_URL + "/storage/v1/object/public/ai-models/chess_ai_weights.bin";
 const string BUFFER_REST_URL = SUPABASE_URL + "/rest/v1/chess_training_buffer?on_conflict=slot_id";
 
-const int NUM_ARENAS = 250;
+const int NUM_ARENAS = 200;
 const int INPUT_SIZE = 768;
 const int HIDDEN_SIZE = 128;
 const int SEARCH_DEPTH = 2;
